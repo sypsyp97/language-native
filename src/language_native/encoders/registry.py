@@ -1,0 +1,2111 @@
+"""Verified 2025-2026 SOTA encoder, frontier LLM, and benchmark registry for language-native."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Literal
+
+__all__ = [
+    "EncoderSpec",
+    "LLMSpec",
+    "BenchmarkSpec",
+    "SOTA_ENCODERS",
+    "SOTA_LLMS",
+    "SOTA_BENCHMARKS",
+    "get_encoder",
+    "get_llm",
+    "get_benchmark",
+    "encoders_by_modality",
+    "encoder_scale_ladder",
+    "llm_scale_ladder",
+    "llms_fitting_vram",
+]
+
+Modality = Literal["image", "video", "audio", "medical", "scientific"]
+PretrainingParadigm = Literal[
+    "pure_ssl",
+    "contrastive_vl",
+    "caption_generative",
+    "agglomerative_distill",
+    "world_model_ssl",
+    "masked_lm_scientific",
+]
+LoaderKind = Literal["transformers", "timm", "open_clip", "custom_remote_code", "custom_package"]
+GatingLevel = Literal["none", "auto", "manual"]
+LLMFamily = Literal["qwen3", "qwen3_5", "llama3", "gemma3", "deepseek_r1", "llama4", "mistral"]
+PrecisionKind = Literal["bf16", "fp8"]
+AttentionPattern = Literal[
+    "full_gqa",
+    "hybrid_deltanet_3to1",
+    "hybrid_sliding_5to1",
+    "hybrid_irope_moe",
+]
+HardwareTier = Literal[
+    "gpu_10gb",
+    "gpu_48gb",
+    "gpu_80gb",
+    "colab_g4_96gb",
+    "gpu_4x80gb",
+]
+StorageTarget = Literal["shared_storage", "colab_ephemeral", "local_scratch_stream"]
+
+
+def _require_pos_int(name: str, val: object, min_val: int = 1) -> None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        raise ValueError(f"{name} must be int >= {min_val}, got {val!r}")
+
+
+def _require_pos_float(name: str, val: object) -> None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite float > 0, got {val!r}")
+
+
+def _require_nonempty_str(name: str, val: object) -> None:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{name} must be a non-empty string, got {val!r}")
+
+
+@dataclass(frozen=True)
+class EncoderSpec:
+    """Verified architectural, loader, VRAM, and gating specification for a modality encoder."""
+
+    key: str
+    hf_id: str
+    ungated_hf_id: str | None
+    family: str
+    modality: Modality
+    pretraining_paradigm: PretrainingParadigm
+    scale_ladder: str | None
+    scale_rank: int
+    params_m: float
+    hidden_dim: int
+    num_layers: int
+    patch_size: int | tuple[int, int] | None
+    default_resolution: int | tuple[int, int] | None
+    num_patches: int | None
+    prefix_tokens: int
+    loader: LoaderKind
+    trust_remote_code: bool
+    standard_env_compat: bool
+    local_cache_path: str | None
+    weight_gb: float
+    vram_bf16_gb: float
+    gated: GatingLevel
+    license: str
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        _require_nonempty_str("key", self.key)
+        _require_nonempty_str("hf_id", self.hf_id)
+        if self.ungated_hf_id is not None:
+            _require_nonempty_str("ungated_hf_id", self.ungated_hf_id)
+        _require_nonempty_str("family", self.family)
+        if self.modality not in ("image", "video", "audio", "medical", "scientific"):
+            raise ValueError(f"unsupported modality: {self.modality!r}")
+        if self.pretraining_paradigm not in (
+            "pure_ssl",
+            "contrastive_vl",
+            "caption_generative",
+            "agglomerative_distill",
+            "world_model_ssl",
+            "masked_lm_scientific",
+        ):
+            raise ValueError(f"unsupported pretraining_paradigm: {self.pretraining_paradigm!r}")
+        _require_pos_int("scale_rank", self.scale_rank, 0)
+        _require_pos_float("params_m", self.params_m)
+        _require_pos_int("hidden_dim", self.hidden_dim, 1)
+        _require_pos_int("num_layers", self.num_layers, 1)
+        if self.num_patches is not None:
+            _require_pos_int("num_patches", self.num_patches, 1)
+        _require_pos_int("prefix_tokens", self.prefix_tokens, 0)
+        if self.loader not in ("transformers", "timm", "open_clip", "custom_remote_code", "custom_package"):
+            raise ValueError(f"unsupported loader: {self.loader!r}")
+        _require_pos_float("weight_gb", self.weight_gb)
+        _require_pos_float("vram_bf16_gb", self.vram_bf16_gb)
+        if self.gated not in ("none", "auto", "manual"):
+            raise ValueError(f"unsupported gated level: {self.gated!r}")
+        _require_nonempty_str("license", self.license)
+        if self.gated == "none" and self.ungated_hf_id is None:
+            raise ValueError(f"{self.key}: ungated model must set ungated_hf_id (typically equal to hf_id)")
+
+    @property
+    def is_gated(self) -> bool:
+        return self.gated != "none"
+
+    @property
+    def has_ungated_mirror(self) -> bool:
+        return self.ungated_hf_id is not None
+
+    def resolve_hf_id(self, *, prefer_ungated: bool = True) -> str:
+        """Return usable HF repo ID; raises ValueError if ungated is required and unavailable."""
+        if not prefer_ungated:
+            return self.hf_id
+        if self.ungated_hf_id is not None:
+            return self.ungated_hf_id
+        raise ValueError(f"encoder {self.key!r} ({self.hf_id}) is gated ({self.gated}) with no ungated mirror")
+
+
+@dataclass(frozen=True)
+class LLMSpec:
+    """Verified architectural, precision, VRAM, and CED compatibility spec for a frozen target LLM."""
+
+    key: str
+    hf_id: str
+    ungated_hf_id: str | None
+    family: LLMFamily
+    scale_ladder: str
+    params_b: float
+    active_params_b: float
+    hidden_dim: int
+    num_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    model_type: str
+    architecture_class: str
+    precision: PrecisionKind
+    attention_pattern: AttentionPattern
+    ced_b1_mid_compatible: bool
+    ced_b2_kv_compatible: bool
+    nested_text_config: bool
+    min_transformers_version: str
+    standard_env_compat: bool
+    local_cache_path: str | None
+    weight_gb: float
+    vram_bf16_gb: float
+    vram_fp8_gb: float
+    recommended_hardware: HardwareTier
+    gated: GatingLevel
+    license: str
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        _require_nonempty_str("key", self.key)
+        _require_nonempty_str("hf_id", self.hf_id)
+        if self.ungated_hf_id is not None:
+            _require_nonempty_str("ungated_hf_id", self.ungated_hf_id)
+        if self.family not in ("qwen3", "qwen3_5", "llama3", "gemma3", "deepseek_r1", "llama4", "mistral"):
+            raise ValueError(f"unsupported LLM family: {self.family!r}")
+        _require_nonempty_str("scale_ladder", self.scale_ladder)
+        _require_pos_float("params_b", self.params_b)
+        _require_pos_float("active_params_b", self.active_params_b)
+        if self.active_params_b > self.params_b + 1e-6:
+            raise ValueError(f"{self.key}: active_params_b ({self.active_params_b}) > params_b ({self.params_b})")
+        _require_pos_int("hidden_dim", self.hidden_dim, 1)
+        _require_pos_int("num_layers", self.num_layers, 2)
+        _require_pos_int("num_attention_heads", self.num_attention_heads, 1)
+        _require_pos_int("num_key_value_heads", self.num_key_value_heads, 1)
+        if self.num_attention_heads % self.num_key_value_heads != 0:
+            raise ValueError(
+                f"{self.key}: num_key_value_heads ({self.num_key_value_heads}) must divide "
+                f"num_attention_heads ({self.num_attention_heads})"
+            )
+        _require_pos_int("head_dim", self.head_dim, 1)
+        _require_nonempty_str("model_type", self.model_type)
+        _require_nonempty_str("architecture_class", self.architecture_class)
+        if self.precision not in ("bf16", "fp8"):
+            raise ValueError(f"unsupported precision: {self.precision!r}")
+        if self.attention_pattern not in (
+            "full_gqa",
+            "hybrid_deltanet_3to1",
+            "hybrid_sliding_5to1",
+            "hybrid_irope_moe",
+        ):
+            raise ValueError(f"unsupported attention_pattern: {self.attention_pattern!r}")
+        _require_nonempty_str("min_transformers_version", self.min_transformers_version)
+        _require_pos_float("weight_gb", self.weight_gb)
+        _require_pos_float("vram_bf16_gb", self.vram_bf16_gb)
+        _require_pos_float("vram_fp8_gb", self.vram_fp8_gb)
+        if self.vram_fp8_gb >= self.vram_bf16_gb:
+            raise ValueError(
+                f"{self.key}: vram_fp8_gb ({self.vram_fp8_gb}) must be < vram_bf16_gb ({self.vram_bf16_gb})"
+            )
+        if self.recommended_hardware not in (
+            "gpu_10gb",
+            "gpu_48gb",
+            "gpu_80gb",
+            "colab_g4_96gb",
+            "gpu_4x80gb",
+        ):
+            raise ValueError(f"unsupported recommended_hardware: {self.recommended_hardware!r}")
+        if self.gated not in ("none", "auto", "manual"):
+            raise ValueError(f"unsupported gated level: {self.gated!r}")
+        _require_nonempty_str("license", self.license)
+        if self.gated == "none" and self.ungated_hf_id is None:
+            raise ValueError(f"{self.key}: ungated LLM must set ungated_hf_id")
+
+    @property
+    def is_gated(self) -> bool:
+        return self.gated != "none"
+
+    @property
+    def is_moe(self) -> bool:
+        return self.active_params_b < self.params_b
+
+    def vram_gb(self, precision: PrecisionKind | None = None) -> float:
+        mode = self.precision if precision is None else precision
+        if mode == "bf16":
+            return self.vram_bf16_gb
+        if mode == "fp8":
+            return self.vram_fp8_gb
+        raise ValueError(f"unsupported precision: {mode!r}")
+
+    def resolve_hf_id(self, *, prefer_ungated: bool = True) -> str:
+        """Return usable HF repo ID; raises ValueError if ungated is required and unavailable."""
+        if not prefer_ungated:
+            return self.hf_id
+        if self.ungated_hf_id is not None:
+            return self.ungated_hf_id
+        raise ValueError(f"LLM {self.key!r} ({self.hf_id}) is gated ({self.gated}) with no ungated mirror")
+
+
+@dataclass(frozen=True)
+class BenchmarkSpec:
+    """Verified public benchmark dataset spec and storage placement."""
+
+    key: str
+    hf_id: str
+    modality: Modality
+    task: str
+    num_rows: int | None
+    download_gb: float
+    eval_only_gb: float | None
+    gated: GatingLevel
+    license: str
+    offline_self_contained: bool
+    recommended_storage: StorageTarget
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        _require_nonempty_str("key", self.key)
+        _require_nonempty_str("hf_id", self.hf_id)
+        if self.modality not in ("image", "video", "audio", "medical", "scientific"):
+            raise ValueError(f"unsupported modality: {self.modality!r}")
+        _require_nonempty_str("task", self.task)
+        if self.num_rows is not None:
+            _require_pos_int("num_rows", self.num_rows, 1)
+        _require_pos_float("download_gb", self.download_gb)
+        if self.eval_only_gb is not None:
+            _require_pos_float("eval_only_gb", self.eval_only_gb)
+        if self.gated not in ("none", "auto", "manual"):
+            raise ValueError(f"unsupported gated level: {self.gated!r}")
+        _require_nonempty_str("license", self.license)
+        if self.recommended_storage not in ("shared_storage", "colab_ephemeral", "local_scratch_stream"):
+            raise ValueError(f"unsupported recommended_storage: {self.recommended_storage!r}")
+
+
+SOTA_ENCODERS: dict[str, EncoderSpec] = {
+    # --- Image: Pure SSL Scale Ladder (DINOv3 ViT-S/16 -> ViT-H+/16) ---
+    "dinov3_vits16": EncoderSpec(
+        key="dinov3_vits16",
+        hf_id="facebook/dinov3-vits16-pretrain-lvd1689m",
+        ungated_hf_id="timm/vit_small_patch16_dinov3.lvd1689m",
+        family="dinov3",
+        modality="image",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="dinov3_ssl",
+        scale_rank=0,
+        params_m=21.60,
+        hidden_dim=384,
+        num_layers=12,
+        patch_size=16,
+        default_resolution=224,
+        num_patches=196,
+        prefix_tokens=5,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.080,
+        vram_bf16_gb=0.25,
+        gated="manual",
+        license="dinov3-license",
+        notes="1 CLS + 4 registers; timm default 256px gives 256 patches; native in local timm 1.0.31 eva.py.",
+    ),
+    "dinov3_vitb16": EncoderSpec(
+        key="dinov3_vitb16",
+        hf_id="facebook/dinov3-vitb16-pretrain-lvd1689m",
+        ungated_hf_id="timm/vit_base_patch16_dinov3.lvd1689m",
+        family="dinov3",
+        modality="image",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="dinov3_ssl",
+        scale_rank=1,
+        params_m=85.66,
+        hidden_dim=768,
+        num_layers=12,
+        patch_size=16,
+        default_resolution=224,
+        num_patches=196,
+        prefix_tokens=5,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.319,
+        vram_bf16_gb=0.50,
+        gated="manual",
+        license="dinov3-license",
+        notes="1 CLS + 4 registers; ungated timm mirror supported natively in local timm 1.0.31.",
+    ),
+    "dinov3_vitl16": EncoderSpec(
+        key="dinov3_vitl16",
+        hf_id="facebook/dinov3-vitl16-pretrain-lvd1689m",
+        ungated_hf_id="LibreYOLO/LibreDINOv3vitl16",
+        family="dinov3",
+        modality="image",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="dinov3_ssl",
+        scale_rank=2,
+        params_m=303.13,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=16,
+        default_resolution=224,
+        num_patches=196,
+        prefix_tokens=5,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.129,
+        vram_bf16_gb=1.10,
+        gated="manual",
+        license="dinov3-license",
+        notes="1 CLS + 4 registers; LibreYOLO mirror already cached on local; timm mirror also ungated.",
+    ),
+    "dinov3_vith16plus": EncoderSpec(
+        key="dinov3_vith16plus",
+        hf_id="facebook/dinov3-vith16plus-pretrain-lvd1689m",
+        ungated_hf_id="LibreYOLO/LibreDINOv3vith16plus",
+        family="dinov3",
+        modality="image",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="dinov3_ssl",
+        scale_rank=3,
+        params_m=840.59,
+        hidden_dim=1280,
+        num_layers=32,
+        patch_size=16,
+        default_resolution=224,
+        num_patches=196,
+        prefix_tokens=5,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.566,
+        vram_bf16_gb=2.40,
+        gated="manual",
+        license="dinov3-license",
+        notes="LibreYOLO mirror is BF16 (1.566 GiB); official Meta F32 is 3.132 GiB; timm mirror ungated.",
+    ),
+    # --- Image: Pure SSL Anchor + SOTA Non-SSL Baselines ---
+    "dinov2_vitl14": EncoderSpec(
+        key="dinov2_vitl14",
+        hf_id="facebook/dinov2-large",
+        ungated_hf_id="facebook/dinov2-large",
+        family="dinov2",
+        modality="image",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=304.37,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=14,
+        default_resolution=224,
+        num_patches=256,
+        prefix_tokens=1,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.134,
+        vram_bf16_gb=1.10,
+        gated="none",
+        license="apache-2.0",
+        notes="Primary image SSL anchor already cached on local; 256 patches at 224px (1369 at 518px).",
+    ),
+    "ijepa_vith14_1k": EncoderSpec(
+        key="ijepa_vith14_1k",
+        hf_id="facebook/ijepa_vith14_1k",
+        ungated_hf_id="facebook/ijepa_vith14_1k",
+        family="ijepa",
+        modality="image",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="ijepa_ssl",
+        scale_rank=0,
+        params_m=630.76,
+        hidden_dim=1280,
+        num_layers=32,
+        patch_size=14,
+        default_resolution=224,
+        num_patches=256,
+        prefix_tokens=0,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=2.53,
+        vram_bf16_gb=1.60,
+        gated="none",
+        license="cc-by-nc-4.0",
+        notes="Pure image JEPA (ViT-H/14, 224x224, 256 patches, 0 prefix tokens); pure predictive latent SSL.",
+    ),
+    "c_radiov4_so400m": EncoderSpec(
+        key="c_radiov4_so400m",
+        hf_id="nvidia/C-RADIOv4-SO400M",
+        ungated_hf_id="nvidia/C-RADIOv4-SO400M",
+        family="c_radiov4",
+        modality="image",
+        pretraining_paradigm="agglomerative_distill",
+        scale_ladder="c_radiov4",
+        scale_rank=0,
+        params_m=431.24,
+        hidden_dim=1152,
+        num_layers=27,
+        patch_size=16,
+        default_resolution=512,
+        num_patches=1024,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.607,
+        vram_bf16_gb=1.60,
+        gated="none",
+        license="nvidia-open-model-license",
+        notes="Returns (summary, spatial_features) separately; arbitrary resolution multiples of 16 up to 2048px.",
+    ),
+    "c_radiov4_h": EncoderSpec(
+        key="c_radiov4_h",
+        hf_id="nvidia/C-RADIOv4-H",
+        ungated_hf_id="nvidia/C-RADIOv4-H",
+        family="c_radiov4",
+        modality="image",
+        pretraining_paradigm="agglomerative_distill",
+        scale_ladder="c_radiov4",
+        scale_rank=1,
+        params_m=651.65,
+        hidden_dim=1280,
+        num_layers=32,
+        patch_size=16,
+        default_resolution=512,
+        num_patches=1024,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=2.428,
+        vram_bf16_gb=2.20,
+        gated="none",
+        license="nvidia-open-model-license",
+        notes="Distilled from SigLIP2-g + DINOv2 + SAM; 256 patches at 256px, 1024 at 512px.",
+    ),
+    "pe_core_l14_336": EncoderSpec(
+        key="pe_core_l14_336",
+        hf_id="facebook/PE-Core-L14-336",
+        ungated_hf_id="timm/vit_pe_core_large_patch14_336.fb",
+        family="pe_core",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=317.15,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=14,
+        default_resolution=336,
+        num_patches=576,
+        prefix_tokens=1,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.182,
+        vram_bf16_gb=1.30,
+        gated="none",
+        license="apache-2.0",
+        notes="Use timm mirror for zero extra deps (native in local timm 1.0.31); official repo is 2.50 GiB full CLIP .pt.",
+    ),
+    "pe_spatial_l14_448": EncoderSpec(
+        key="pe_spatial_l14_448",
+        hf_id="facebook/PE-Spatial-L14-448",
+        ungated_hf_id="timm/vit_pe_spatial_large_patch14_448.fb",
+        family="pe_spatial",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder="pe_spatial",
+        scale_rank=0,
+        params_m=303.96,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=14,
+        default_resolution=448,
+        num_patches=1024,
+        prefix_tokens=1,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.132,
+        vram_bf16_gb=1.50,
+        gated="none",
+        license="apache-2.0",
+        notes="Dense spatial-aligned Perception Encoder; native in local timm 1.0.31 eva.py.",
+    ),
+    "pe_spatial_g14_448": EncoderSpec(
+        key="pe_spatial_g14_448",
+        hf_id="facebook/PE-Spatial-G14-448",
+        ungated_hf_id="timm/vit_pe_spatial_gigantic_patch14_448.fb",
+        family="pe_spatial",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder="pe_spatial",
+        scale_rank=1,
+        params_m=1851.89,
+        hidden_dim=1536,
+        num_layers=50,
+        patch_size=14,
+        default_resolution=448,
+        num_patches=1024,
+        prefix_tokens=0,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=6.899,
+        vram_bf16_gb=5.20,
+        gated="none",
+        license="apache-2.0",
+        notes="No CLS token (pos_embed 1024x1536); native in local timm 1.0.31 eva.py; prefer Colab ephemeral download.",
+    ),
+    "siglip2_so400m_384": EncoderSpec(
+        key="siglip2_so400m_384",
+        hf_id="google/siglip2-so400m-patch14-384",
+        ungated_hf_id="google/siglip2-so400m-patch14-384",
+        family="siglip2",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=428.00,
+        hidden_dim=1152,
+        num_layers=27,
+        patch_size=14,
+        default_resolution=384,
+        num_patches=729,
+        prefix_tokens=0,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=4.232,
+        vram_bf16_gb=1.50,
+        gated="none",
+        license="apache-2.0",
+        notes="Vision tower ~428M params (full dual-encoder repo 1136M, 4.232 GiB F32); already cached on local.",
+    ),
+    "tipsv2_vitb14": EncoderSpec(
+        key="tipsv2_vitb14",
+        hf_id="google/tipsv2-b14",
+        ungated_hf_id="timm/vit_base_patch14_reg1_tipsv2.webli",
+        family="tipsv2",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder="tipsv2_spatial_vl",
+        scale_rank=0,
+        params_m=86.31,
+        hidden_dim=768,
+        num_layers=12,
+        patch_size=14,
+        default_resolution=448,
+        num_patches=1024,
+        prefix_tokens=2,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.322,
+        vram_bf16_gb=0.65,
+        gated="none",
+        license="apache-2.0",
+        notes=(
+            "Google TIPSv2 (arXiv:2604.12012) spatial-aware V-L + iBOT++; 1 CLS + 1 register; "
+            "native in local timm 1.0.31; expects [0,1] pixels (mean=0, std=1); full HF dual-encoder 0.730 GiB."
+        ),
+    ),
+    "tipsv2_vitl14": EncoderSpec(
+        key="tipsv2_vitl14",
+        hf_id="google/tipsv2-l14",
+        ungated_hf_id="timm/vit_large_patch14_reg1_tipsv2.webli",
+        family="tipsv2",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder="tipsv2_spatial_vl",
+        scale_rank=1,
+        params_m=304.01,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=14,
+        default_resolution=448,
+        num_patches=1024,
+        prefix_tokens=2,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.133,
+        vram_bf16_gb=1.30,
+        gated="none",
+        license="apache-2.0",
+        notes=(
+            "Google TIPSv2 ViT-L/14 (1 CLS + 1 register, 32x32=1024 patches at 448px); "
+            "native in local timm 1.0.31; expects [0,1] pixels (mean=0, std=1); full HF dual-encoder 1.818 GiB."
+        ),
+    ),
+    "tipsv2_so400m14": EncoderSpec(
+        key="tipsv2_so400m14",
+        hf_id="google/tipsv2-so400m14",
+        ungated_hf_id="timm/vit_so400m_patch14_reg1_tipsv2.webli",
+        family="tipsv2",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder="tipsv2_spatial_vl",
+        scale_rank=2,
+        params_m=413.39,
+        hidden_dim=1152,
+        num_layers=27,
+        patch_size=14,
+        default_resolution=448,
+        num_patches=1024,
+        prefix_tokens=2,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.540,
+        vram_bf16_gb=1.65,
+        gated="none",
+        license="apache-2.0",
+        notes=(
+            "Google TIPSv2 SoViT-400M/14 (direct spatial-aware peer to SigLIP2-SO400M and C-RADIOv4-SO400M); "
+            "native in local timm 1.0.31; expects [0,1] pixels (mean=0, std=1); full HF dual-encoder 3.210 GiB."
+        ),
+    ),
+    "tipsv2_vitg14": EncoderSpec(
+        key="tipsv2_vitg14",
+        hf_id="google/tipsv2-g14",
+        ungated_hf_id="timm/vit_giant_patch14_reg1_tipsv2.webli",
+        family="tipsv2",
+        modality="image",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder="tipsv2_spatial_vl",
+        scale_rank=3,
+        params_m=1135.95,
+        hidden_dim=1536,
+        num_layers=40,
+        patch_size=14,
+        default_resolution=448,
+        num_patches=1024,
+        prefix_tokens=2,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=4.232,
+        vram_bf16_gb=3.60,
+        gated="none",
+        license="apache-2.0",
+        notes=(
+            "Google TIPSv2 ViT-g/14 (SwiGLU FFN, 40L/1536d, 1 CLS + 1 register); "
+            "native in local timm 1.0.31; expects [0,1] pixels (mean=0, std=1); full HF dual-encoder 5.681 GiB."
+        ),
+    ),
+    "openvision2_vitl14_224": EncoderSpec(
+        key="openvision2_vitl14_224",
+        hf_id="UCSC-VLAA/openvision2-vit-large-patch14-224-vision-only",
+        ungated_hf_id="UCSC-VLAA/openvision2-vit-large-patch14-224-vision-only",
+        family="openvision2",
+        modality="image",
+        pretraining_paradigm="caption_generative",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=304.00,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=14,
+        default_resolution=224,
+        num_patches=256,
+        prefix_tokens=1,
+        loader="open_clip",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.818,
+        vram_bf16_gb=1.10,
+        gated="none",
+        license="apache-2.0",
+        notes="Caption-only generative baseline already cached on local; uses open_clip_config.json (repo 1.636 GiB bin+st).",
+    ),
+    # --- Video: World Model SSL Scale Ladder (V-JEPA 2 & 2.1) ---
+    "vjepa2_vitl": EncoderSpec(
+        key="vjepa2_vitl",
+        hf_id="facebook/vjepa2-vitl-fpc64-256",
+        ungated_hf_id="facebook/vjepa2-vitl-fpc64-256",
+        family="vjepa2",
+        modality="video",
+        pretraining_paradigm="world_model_ssl",
+        scale_ladder="vjepa2_ssl",
+        scale_rank=0,
+        params_m=325.97,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=16,
+        default_resolution=256,
+        num_patches=8192,
+        prefix_tokens=0,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.214,
+        vram_bf16_gb=2.20,
+        gated="none",
+        license="mit",
+        notes="Already cached on local storage; tubelet_size=2, 64 frames -> 32x16x16=8192 tokens; native in transformers 4.57.6.",
+    ),
+    "vjepa2_vith": EncoderSpec(
+        key="vjepa2_vith",
+        hf_id="facebook/vjepa2-vith-fpc64-256",
+        ungated_hf_id="facebook/vjepa2-vith-fpc64-256",
+        family="vjepa2",
+        modality="video",
+        pretraining_paradigm="world_model_ssl",
+        scale_ladder="vjepa2_ssl",
+        scale_rank=1,
+        params_m=653.93,
+        hidden_dim=1280,
+        num_layers=32,
+        patch_size=16,
+        default_resolution=256,
+        num_patches=8192,
+        prefix_tokens=0,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=2.436,
+        vram_bf16_gb=3.40,
+        gated="none",
+        license="mit",
+        notes="Already cached on local storage; tubelet_size=2, 64 frames -> 8192 tokens.",
+    ),
+    "vjepa2_vitg": EncoderSpec(
+        key="vjepa2_vitg",
+        hf_id="facebook/vjepa2-vitg-fpc64-256",
+        ungated_hf_id="facebook/vjepa2-vitg-fpc64-256",
+        family="vjepa2",
+        modality="video",
+        pretraining_paradigm="world_model_ssl",
+        scale_ladder="vjepa2_ssl",
+        scale_rank=2,
+        params_m=1034.56,
+        hidden_dim=1408,
+        num_layers=40,
+        patch_size=16,
+        default_resolution=256,
+        num_patches=8192,
+        prefix_tokens=0,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=3.854,
+        vram_bf16_gb=4.60,
+        gated="none",
+        license="apache-2.0",
+        notes="Already cached on local storage; 1.03B world-model encoder; zero download cost on local.",
+    ),
+    "vjepa2_1_vitl_384": EncoderSpec(
+        key="vjepa2_1_vitl_384",
+        hf_id="apiantonio/vjepa2.1-vit-large-384",
+        ungated_hf_id="apiantonio/vjepa2.1-vit-large-384",
+        family="vjepa2_1",
+        modality="video",
+        pretraining_paradigm="world_model_ssl",
+        scale_ladder="vjepa2_1_ssl",
+        scale_rank=0,
+        params_m=327.65,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=16,
+        default_resolution=384,
+        num_patches=18432,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.221,
+        vram_bf16_gb=3.20,
+        gated="none",
+        license="mit",
+        notes="Community HF port of Meta V-JEPA 2.1 (dense predictive loss + deep self-supervision); 32x24x24=18432 tokens.",
+    ),
+    "vjepa2_1_vitg_384": EncoderSpec(
+        key="vjepa2_1_vitg_384",
+        hf_id="apiantonio/vjepa2.1-vit-giant-384",
+        ungated_hf_id="apiantonio/vjepa2.1-vit-giant-384",
+        family="vjepa2_1",
+        modality="video",
+        pretraining_paradigm="world_model_ssl",
+        scale_ladder="vjepa2_1_ssl",
+        scale_rank=1,
+        params_m=1068.67,
+        hidden_dim=1408,
+        num_layers=40,
+        patch_size=16,
+        default_resolution=384,
+        num_patches=18432,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=3.981,
+        vram_bf16_gb=5.80,
+        gated="none",
+        license="mit",
+        notes="Community HF port of Meta V-JEPA 2.1 ViT-g; also 1.9B gigantic (7.10 GiB) available.",
+    ),
+    # --- Audio: Pure SSL Scale Ladder (Dasheng, EAT, WavJEPA) ---
+    "dasheng_base": EncoderSpec(
+        key="dasheng_base",
+        hf_id="mispeech/dasheng-base",
+        ungated_hf_id="mispeech/dasheng-base",
+        family="dasheng",
+        modality="audio",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="dasheng_ssl",
+        scale_rank=0,
+        params_m=85.45,
+        hidden_dim=768,
+        num_layers=12,
+        patch_size=(64, 4),
+        default_resolution=(64, 1008),
+        num_patches=252,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.318,
+        vram_bf16_gb=0.45,
+        gated="none",
+        license="apache-2.0",
+        notes="Already cached on local archive; 10s 16kHz -> 252 frames at 25Hz.",
+    ),
+    "dasheng_0_6b": EncoderSpec(
+        key="dasheng_0_6b",
+        hf_id="mispeech/dasheng-0.6B",
+        ungated_hf_id="mispeech/dasheng-0.6B",
+        family="dasheng",
+        modality="audio",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="dasheng_ssl",
+        scale_rank=1,
+        params_m=630.33,
+        hidden_dim=1280,
+        num_layers=32,
+        patch_size=(64, 4),
+        default_resolution=(64, 1008),
+        num_patches=252,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=2.348,
+        vram_bf16_gb=1.80,
+        gated="none",
+        license="apache-2.0",
+        notes="Mid-tier pure-SSL audio encoder; same 252-frame interface as dasheng-base.",
+    ),
+    "dasheng_1_2b": EncoderSpec(
+        key="dasheng_1_2b",
+        hf_id="mispeech/dasheng-1.2B",
+        ungated_hf_id="mispeech/dasheng-1.2B",
+        family="dasheng",
+        modality="audio",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="dasheng_ssl",
+        scale_rank=2,
+        params_m=1134.05,
+        hidden_dim=1536,
+        num_layers=40,
+        patch_size=(64, 4),
+        default_resolution=(64, 1008),
+        num_patches=252,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=4.225,
+        vram_bf16_gb=3.00,
+        gated="none",
+        license="apache-2.0",
+        notes="Largest open pure-SSL general audio encoder (1.13B params, 40L/1536d).",
+    ),
+    "eat_base": EncoderSpec(
+        key="eat_base",
+        hf_id="worstchan/EAT-base_epoch30_pretrain",
+        ungated_hf_id="worstchan/EAT-base_epoch30_pretrain",
+        family="eat",
+        modality="audio",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="eat_ssl",
+        scale_rank=0,
+        params_m=89.97,
+        hidden_dim=768,
+        num_layers=12,
+        patch_size=16,
+        default_resolution=(1024, 128),
+        num_patches=512,
+        prefix_tokens=1,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.335,
+        vram_bf16_gb=0.50,
+        gated="none",
+        license="mit",
+        notes="Already cached on local archive; current v2 audio baseline.",
+    ),
+    "eat_large": EncoderSpec(
+        key="eat_large",
+        hf_id="worstchan/EAT-large_epoch20_pretrain",
+        ungated_hf_id="worstchan/EAT-large_epoch20_pretrain",
+        family="eat",
+        modality="audio",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder="eat_ssl",
+        scale_rank=1,
+        params_m=308.87,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=16,
+        default_resolution=(1024, 128),
+        num_patches=512,
+        prefix_tokens=1,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.151,
+        vram_bf16_gb=1.10,
+        gated="none",
+        license="mit",
+        notes="Direct 3.4x scale-up of current EAT-base; drop-in compatible with ClothoEatDataset.",
+    ),
+    "wavjepa_base": EncoderSpec(
+        key="wavjepa_base",
+        hf_id="labhamlet/wavjepa-base",
+        ungated_hf_id="labhamlet/wavjepa-base",
+        family="wavjepa",
+        modality="audio",
+        pretraining_paradigm="world_model_ssl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=196.30,
+        hidden_dim=768,
+        num_layers=12,
+        patch_size=None,
+        default_resolution=None,
+        num_patches=None,
+        prefix_tokens=0,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.731,
+        vram_bf16_gb=0.75,
+        gated="none",
+        license="mit",
+        notes="Raw waveform Audio-JEPA (12L/768d encoder + predictor); wavjepa-nat-base also ungated (0.746 GiB).",
+    ),
+    # --- Medical ---
+    "rad_dino": EncoderSpec(
+        key="rad_dino",
+        hf_id="microsoft/rad-dino",
+        ungated_hf_id="microsoft/rad-dino",
+        family="rad_dino",
+        modality="medical",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=86.58,
+        hidden_dim=768,
+        num_layers=12,
+        patch_size=14,
+        default_resolution=518,
+        num_patches=1369,
+        prefix_tokens=1,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.323,
+        vram_bf16_gb=0.60,
+        gated="none",
+        license="msrl-non-commercial",
+        notes="Already cached on local archive; pure image-only CXR DINOv2-B/14 (37x37=1369 patches).",
+    ),
+    "rad_dino_maira2": EncoderSpec(
+        key="rad_dino_maira2",
+        hf_id="microsoft/rad-dino-maira-2",
+        ungated_hf_id="microsoft/rad-dino-maira-2",
+        family="rad_dino",
+        modality="medical",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=86.58,
+        hidden_dim=768,
+        num_layers=12,
+        patch_size=14,
+        default_resolution=518,
+        num_patches=1369,
+        prefix_tokens=1,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=0.323,
+        vram_bf16_gb=0.60,
+        gated="none",
+        license="msrl-non-commercial",
+        notes="Updated MAIRA-2 CXR backbone; drop-in Dinov2Model replacement for rad_dino (0.323 GiB).",
+    ),
+    "medsiglip_448": EncoderSpec(
+        key="medsiglip_448",
+        hf_id="google/medsiglip-448",
+        ungated_hf_id=None,
+        family="medsiglip",
+        modality="medical",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=428.00,
+        hidden_dim=1152,
+        num_layers=27,
+        patch_size=14,
+        default_resolution=448,
+        num_patches=1024,
+        prefix_tokens=0,
+        loader="transformers",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=3.272,
+        vram_bf16_gb=1.60,
+        gated="auto",
+        license="hai-def",
+        notes="Auto-gated (click-accept HAI-DEF terms with HF token); 878M full dual-encoder repo (~428M vision).",
+    ),
+    "uni2_h": EncoderSpec(
+        key="uni2_h",
+        hf_id="MahmoodLab/UNI2-h",
+        ungated_hf_id=None,
+        family="uni2",
+        modality="medical",
+        pretraining_paradigm="pure_ssl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=681.00,
+        hidden_dim=1536,
+        num_layers=24,
+        patch_size=14,
+        default_resolution=224,
+        num_patches=256,
+        prefix_tokens=9,
+        loader="timm",
+        trust_remote_code=False,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=2.538,
+        vram_bf16_gb=2.10,
+        gated="auto",
+        license="cc-by-nc-nd-4.0",
+        notes="Auto-gated pathology ViT-H/14 (1 CLS + 8 registers); requires institutional HF token approval.",
+    ),
+    "merlin_3d_ct": EncoderSpec(
+        key="merlin_3d_ct",
+        hf_id="stanfordmimi/Merlin",
+        ungated_hf_id="stanfordmimi/Merlin",
+        family="merlin",
+        modality="medical",
+        pretraining_paradigm="contrastive_vl",
+        scale_ladder=None,
+        scale_rank=0,
+        params_m=40.00,
+        hidden_dim=2048,
+        num_layers=50,
+        patch_size=None,
+        default_resolution=None,
+        num_patches=None,
+        prefix_tokens=0,
+        loader="custom_package",
+        trust_remote_code=False,
+        standard_env_compat=False,
+        local_cache_path=None,
+        weight_gb=1.010,
+        vram_bf16_gb=2.50,
+        gated="none",
+        license="mit",
+        notes="Ungated MIT; download ONLY the 1.01 GiB CLIP ckpt (full repo is 70.88 GiB with GPT2/nnUNet weights); needs merlin pkg.",
+    ),
+    # --- Scientific Non-Perceptual (ESM-C recommended over Uni-Mol2) ---
+    "esmc_300m": EncoderSpec(
+        key="esmc_300m",
+        hf_id="biohub/ESMC-300M",
+        ungated_hf_id="biohub/ESMC-300M",
+        family="esmc",
+        modality="scientific",
+        pretraining_paradigm="masked_lm_scientific",
+        scale_ladder="esmc_protein",
+        scale_rank=0,
+        params_m=333.00,
+        hidden_dim=960,
+        num_layers=30,
+        patch_size=None,
+        default_resolution=None,
+        num_patches=None,
+        prefix_tokens=1,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.241,
+        vram_bf16_gb=1.10,
+        gated="none",
+        license="mit",
+        notes="Top scientific pick: ungated, zero extra packages (AutoModel trust_remote_code=True), pure amino-acid SSL; pairs with SwissProtCLAP (0.16 GiB).",
+    ),
+    "esmc_600m": EncoderSpec(
+        key="esmc_600m",
+        hf_id="biohub/ESMC-600M",
+        ungated_hf_id="biohub/ESMC-600M",
+        family="esmc",
+        modality="scientific",
+        pretraining_paradigm="masked_lm_scientific",
+        scale_ladder="esmc_protein",
+        scale_rank=1,
+        params_m=575.04,
+        hidden_dim=1152,
+        num_layers=36,
+        patch_size=None,
+        default_resolution=None,
+        num_patches=None,
+        prefix_tokens=1,
+        loader="custom_remote_code",
+        trust_remote_code=True,
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=2.142,
+        vram_bf16_gb=1.80,
+        gated="none",
+        license="mit",
+        notes="Scale-up of esmc_300m (575M, 36L/1152d); Synthyra/ESMplusplus_large offers identical weights with batching helper.",
+    ),
+    "unimol2_310m": EncoderSpec(
+        key="unimol2_310m",
+        hf_id="dptech/Uni-Mol2",
+        ungated_hf_id="dptech/Uni-Mol2",
+        family="unimol2",
+        modality="scientific",
+        pretraining_paradigm="masked_lm_scientific",
+        scale_ladder="unimol2_mol",
+        scale_rank=0,
+        params_m=310.00,
+        hidden_dim=1024,
+        num_layers=24,
+        patch_size=None,
+        default_resolution=None,
+        num_patches=None,
+        prefix_tokens=1,
+        loader="custom_package",
+        trust_remote_code=False,
+        standard_env_compat=False,
+        local_cache_path=None,
+        weight_gb=1.156,
+        vram_bf16_gb=1.20,
+        gated="none",
+        license="mit",
+        notes="Subfile modelzoo/310M/checkpoint.pt (full repo 8.42 GiB across 84M-1.1B); requires unicore + RDKit 3D conformers.",
+    ),
+    "unimol2_1_1b": EncoderSpec(
+        key="unimol2_1_1b",
+        hf_id="dptech/Uni-Mol2",
+        ungated_hf_id="dptech/Uni-Mol2",
+        family="unimol2",
+        modality="scientific",
+        pretraining_paradigm="masked_lm_scientific",
+        scale_ladder="unimol2_mol",
+        scale_rank=1,
+        params_m=1100.00,
+        hidden_dim=1536,
+        num_layers=32,
+        patch_size=None,
+        default_resolution=None,
+        num_patches=None,
+        prefix_tokens=1,
+        loader="custom_package",
+        trust_remote_code=False,
+        standard_env_compat=False,
+        local_cache_path=None,
+        weight_gb=4.207,
+        vram_bf16_gb=3.10,
+        gated="none",
+        license="mit",
+        notes="Subfile modelzoo/1.1B/checkpoint.pt; secondary scientific ladder after ESM-C due to RDKit/unicore dep.",
+    ),
+}
+
+
+SOTA_LLMS: dict[str, LLMSpec] = {
+    # --- Qwen3 Dense Scaling Ladder (0.6B -> 32B, all 6 already cached on local) ---
+    "qwen3_0_6b": LLMSpec(
+        key="qwen3_0_6b",
+        hf_id="Qwen/Qwen3-0.6B",
+        ungated_hf_id="Qwen/Qwen3-0.6B",
+        family="qwen3",
+        scale_ladder="qwen3_dense",
+        params_b=0.75,
+        active_params_b=0.75,
+        hidden_dim=1024,
+        num_layers=28,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="qwen3",
+        architecture_class="Qwen3ForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.51.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=1.400,
+        vram_bf16_gb=2.2,
+        vram_fp8_gb=1.3,
+        recommended_hardware="gpu_10gb",
+        gated="none",
+        license="apache-2.0",
+        notes="Cached on local storage (1.5G); current small teacher T_small anchor.",
+    ),
+    "qwen3_1_7b": LLMSpec(
+        key="qwen3_1_7b",
+        hf_id="Qwen/Qwen3-1.7B",
+        ungated_hf_id="Qwen/Qwen3-1.7B",
+        family="qwen3",
+        scale_ladder="qwen3_dense",
+        params_b=2.03,
+        active_params_b=2.03,
+        hidden_dim=2048,
+        num_layers=28,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="qwen3",
+        architecture_class="Qwen3ForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.51.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=3.784,
+        vram_bf16_gb=5.0,
+        vram_fp8_gb=2.8,
+        recommended_hardware="gpu_10gb",
+        gated="none",
+        license="apache-2.0",
+        notes="Cached on local archive (symlinked into storage hf/hub).",
+    ),
+    "qwen3_4b": LLMSpec(
+        key="qwen3_4b",
+        hf_id="Qwen/Qwen3-4B",
+        ungated_hf_id="Qwen/Qwen3-4B",
+        family="qwen3",
+        scale_ladder="qwen3_dense",
+        params_b=4.02,
+        active_params_b=4.02,
+        hidden_dim=2560,
+        num_layers=36,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="qwen3",
+        architecture_class="Qwen3ForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.51.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=7.492,
+        vram_bf16_gb=9.2,
+        vram_fp8_gb=5.0,
+        recommended_hardware="gpu_10gb",
+        gated="none",
+        license="apache-2.0",
+        notes="Cached on local archive; fits RTX 3080 10GB with --eval-batch 4.",
+    ),
+    "qwen3_8b": LLMSpec(
+        key="qwen3_8b",
+        hf_id="Qwen/Qwen3-8B",
+        ungated_hf_id="Qwen/Qwen3-8B",
+        family="qwen3",
+        scale_ladder="qwen3_dense",
+        params_b=8.19,
+        active_params_b=8.19,
+        hidden_dim=4096,
+        num_layers=36,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="qwen3",
+        architecture_class="Qwen3ForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.51.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=15.256,
+        vram_bf16_gb=18.0,
+        vram_fp8_gb=9.5,
+        recommended_hardware="gpu_48gb",
+        gated="none",
+        license="apache-2.0",
+        notes="Cached on local archive; fits single A40 48GB with headroom.",
+    ),
+    "qwen3_14b": LLMSpec(
+        key="qwen3_14b",
+        hf_id="Qwen/Qwen3-14B",
+        ungated_hf_id="Qwen/Qwen3-14B",
+        family="qwen3",
+        scale_ladder="qwen3_dense",
+        params_b=14.77,
+        active_params_b=14.77,
+        hidden_dim=5120,
+        num_layers=40,
+        num_attention_heads=40,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="qwen3",
+        architecture_class="Qwen3ForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.51.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=27.508,
+        vram_bf16_gb=31.5,
+        vram_fp8_gb=16.5,
+        recommended_hardware="gpu_48gb",
+        gated="none",
+        license="apache-2.0",
+        notes="Cached on local archive; fits single A40 48GB.",
+    ),
+    "qwen3_32b": LLMSpec(
+        key="qwen3_32b",
+        hf_id="Qwen/Qwen3-32B",
+        ungated_hf_id="Qwen/Qwen3-32B",
+        family="qwen3",
+        scale_ladder="qwen3_dense",
+        params_b=32.76,
+        active_params_b=32.76,
+        hidden_dim=5120,
+        num_layers=64,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="qwen3",
+        architecture_class="Qwen3ForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.51.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=61.024,
+        vram_bf16_gb=68.0,
+        vram_fp8_gb=36.5,
+        recommended_hardware="colab_g4_96gb",
+        gated="none",
+        license="apache-2.0",
+        notes="Cached on local archive; fits 1x96GB Colab G4 or 1x80GB A100 in BF16; official Qwen/Qwen3-32B-FP8 is 31.97 GiB.",
+    ),
+    # --- Qwen3.5 Hybrid 3:1 Gated DeltaNet + Full Attention Ladder ---
+    "qwen3_5_4b": LLMSpec(
+        key="qwen3_5_4b",
+        hf_id="Qwen/Qwen3.5-4B",
+        ungated_hf_id="Qwen/Qwen3.5-4B",
+        family="qwen3_5",
+        scale_ladder="qwen3_5_hybrid",
+        params_b=4.66,
+        active_params_b=4.66,
+        hidden_dim=2560,
+        num_layers=32,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=256,
+        model_type="qwen3_5",
+        architecture_class="Qwen3_5ForConditionalGeneration",
+        precision="bf16",
+        attention_pattern="hybrid_deltanet_3to1",
+        ced_b1_mid_compatible=False,
+        ced_b2_kv_compatible=False,
+        nested_text_config=True,
+        min_transformers_version="5.20.0",
+        standard_env_compat=False,
+        local_cache_path=None,
+        weight_gb=8.680,
+        vram_bf16_gb=10.5,
+        vram_fp8_gb=5.8,
+        recommended_hardware="gpu_48gb",
+        gated="none",
+        license="apache-2.0",
+        notes="24 linear_attn (GatedDeltaNet) + 8 full_attn (gated q_proj 2*H*D, partial RoPE 0.25); requires transformers>=5.20 (local transformers>=5.20 venvs, NOT language-native 4.57.6).",
+    ),
+    "qwen3_5_9b": LLMSpec(
+        key="qwen3_5_9b",
+        hf_id="Qwen/Qwen3.5-9B",
+        ungated_hf_id="Qwen/Qwen3.5-9B",
+        family="qwen3_5",
+        scale_ladder="qwen3_5_hybrid",
+        params_b=9.65,
+        active_params_b=9.65,
+        hidden_dim=4096,
+        num_layers=32,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=256,
+        model_type="qwen3_5",
+        architecture_class="Qwen3_5ForConditionalGeneration",
+        precision="bf16",
+        attention_pattern="hybrid_deltanet_3to1",
+        ced_b1_mid_compatible=False,
+        ced_b2_kv_compatible=False,
+        nested_text_config=True,
+        min_transformers_version="5.20.0",
+        standard_env_compat=False,
+        local_cache_path=None,
+        weight_gb=17.980,
+        vram_bf16_gb=21.0,
+        vram_fp8_gb=11.5,
+        recommended_hardware="gpu_48gb",
+        gated="none",
+        license="apache-2.0",
+        notes="24 linear_attn + 8 full_attn; nested config.text_config; native decoder_layer delegation needed for B1 mid-layer injection.",
+    ),
+    "qwen3_5_27b": LLMSpec(
+        key="qwen3_5_27b",
+        hf_id="Qwen/Qwen3.5-27B",
+        ungated_hf_id="Qwen/Qwen3.5-27B",
+        family="qwen3_5",
+        scale_ladder="qwen3_5_hybrid",
+        params_b=27.78,
+        active_params_b=27.78,
+        hidden_dim=5120,
+        num_layers=64,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        head_dim=256,
+        model_type="qwen3_5",
+        architecture_class="Qwen3_5ForConditionalGeneration",
+        precision="bf16",
+        attention_pattern="hybrid_deltanet_3to1",
+        ced_b1_mid_compatible=False,
+        ced_b2_kv_compatible=False,
+        nested_text_config=True,
+        min_transformers_version="5.20.0",
+        standard_env_compat=False,
+        local_cache_path=None,
+        weight_gb=51.747,
+        vram_bf16_gb=58.0,
+        vram_fp8_gb=31.0,
+        recommended_hardware="colab_g4_96gb",
+        gated="none",
+        license="apache-2.0",
+        notes="Already cached on local storage (52G); 48 linear_attn + 16 full_attn; requires transformers>=5.20 and native-layer B1 wrapper.",
+    ),
+    # --- Llama-3 Family (3B -> 70B BF16 & FP8) ---
+    "llama3_2_3b_instruct": LLMSpec(
+        key="llama3_2_3b_instruct",
+        hf_id="meta-llama/Llama-3.2-3B-Instruct",
+        ungated_hf_id="unsloth/Llama-3.2-3B-Instruct",
+        family="llama3",
+        scale_ladder="llama3_dense",
+        params_b=3.21,
+        active_params_b=3.21,
+        hidden_dim=3072,
+        num_layers=28,
+        num_attention_heads=24,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="llama",
+        architecture_class="LlamaForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.45.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=5.984,
+        vram_bf16_gb=7.5,
+        vram_fp8_gb=4.2,
+        recommended_hardware="gpu_10gb",
+        gated="manual",
+        license="llama3.2",
+        notes="Use ungated unsloth mirror (base unsloth/Llama-3.2-3B already cached on local storage at 6.1G).",
+    ),
+    "llama3_1_8b_instruct": LLMSpec(
+        key="llama3_1_8b_instruct",
+        hf_id="meta-llama/Llama-3.1-8B-Instruct",
+        ungated_hf_id="unsloth/Meta-Llama-3.1-8B-Instruct",
+        family="llama3",
+        scale_ladder="llama3_dense",
+        params_b=8.03,
+        active_params_b=8.03,
+        hidden_dim=4096,
+        num_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="llama",
+        architecture_class="LlamaForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.43.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=14.958,
+        vram_bf16_gb=17.8,
+        vram_fp8_gb=9.5,
+        recommended_hardware="gpu_48gb",
+        gated="manual",
+        license="llama3.1",
+        notes="Full GQA dense Llama; ungated unsloth mirror verified (14.96 GiB).",
+    ),
+    "llama3_3_70b_instruct": LLMSpec(
+        key="llama3_3_70b_instruct",
+        hf_id="meta-llama/Llama-3.3-70B-Instruct",
+        ungated_hf_id="unsloth/Llama-3.3-70B-Instruct",
+        family="llama3",
+        scale_ladder="llama3_dense",
+        params_b=70.55,
+        active_params_b=70.55,
+        hidden_dim=8192,
+        num_layers=80,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="llama",
+        architecture_class="LlamaForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.45.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=131.417,
+        vram_bf16_gb=145.0,
+        vram_fp8_gb=76.0,
+        recommended_hardware="gpu_4x80gb",
+        gated="manual",
+        license="llama3.3",
+        notes="BF16 requires 2x94GB H100 (cluster) or 4xA40; weights occupy 131 GiB.",
+    ),
+    "llama3_3_70b_instruct_fp8": LLMSpec(
+        key="llama3_3_70b_instruct_fp8",
+        hf_id="RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic",
+        ungated_hf_id="RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic",
+        family="llama3",
+        scale_ladder="llama3_dense",
+        params_b=70.56,
+        active_params_b=70.56,
+        hidden_dim=8192,
+        num_layers=80,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="llama",
+        architecture_class="LlamaForCausalLM",
+        precision="fp8",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.48.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=67.679,
+        vram_bf16_gb=145.0,
+        vram_fp8_gb=76.0,
+        recommended_hardware="colab_g4_96gb",
+        gated="none",
+        license="llama3.3",
+        notes="Fits single 96GB RTX PRO 6000 (Colab G4) ephemeral download; nvidia/Llama-3.3-70B-Instruct-FP8 is 67.67 GiB alternative.",
+    ),
+    # --- Gemma-3 Family (4B -> 27B) ---
+    "gemma3_4b_it": LLMSpec(
+        key="gemma3_4b_it",
+        hf_id="google/gemma-3-4b-it",
+        ungated_hf_id="unsloth/gemma-3-4b-it",
+        family="gemma3",
+        scale_ladder="gemma3_vlm",
+        params_b=4.30,
+        active_params_b=4.30,
+        hidden_dim=2560,
+        num_layers=34,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=256,
+        model_type="gemma3",
+        architecture_class="Gemma3ForConditionalGeneration",
+        precision="bf16",
+        attention_pattern="hybrid_sliding_5to1",
+        ced_b1_mid_compatible=False,
+        ced_b2_kv_compatible=False,
+        nested_text_config=True,
+        min_transformers_version="4.50.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=8.010,
+        vram_bf16_gb=9.8,
+        vram_fp8_gb=5.4,
+        recommended_hardware="gpu_48gb",
+        gated="manual",
+        license="gemma",
+        notes="Nested config.text_config + 5:1 sliding/global attention + QK-norm; supported in local transformers 4.57.6.",
+    ),
+    "gemma3_12b_it": LLMSpec(
+        key="gemma3_12b_it",
+        hf_id="google/gemma-3-12b-it",
+        ungated_hf_id="unsloth/gemma-3-12b-it",
+        family="gemma3",
+        scale_ladder="gemma3_vlm",
+        params_b=12.19,
+        active_params_b=12.19,
+        hidden_dim=3840,
+        num_layers=48,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=256,
+        model_type="gemma3",
+        architecture_class="Gemma3ForConditionalGeneration",
+        precision="bf16",
+        attention_pattern="hybrid_sliding_5to1",
+        ced_b1_mid_compatible=False,
+        ced_b2_kv_compatible=False,
+        nested_text_config=True,
+        min_transformers_version="4.50.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=22.701,
+        vram_bf16_gb=26.5,
+        vram_fp8_gb=14.5,
+        recommended_hardware="gpu_48gb",
+        gated="manual",
+        license="gemma",
+        notes="Ungated unsloth mirror verified (22.70 GiB BF16); use language_model sub-module for text-only CED.",
+    ),
+    "gemma3_27b_it": LLMSpec(
+        key="gemma3_27b_it",
+        hf_id="google/gemma-3-27b-it",
+        ungated_hf_id="unsloth/gemma-3-27b-it",
+        family="gemma3",
+        scale_ladder="gemma3_vlm",
+        params_b=27.43,
+        active_params_b=27.43,
+        hidden_dim=5376,
+        num_layers=62,
+        num_attention_heads=32,
+        num_key_value_heads=16,
+        head_dim=128,
+        model_type="gemma3",
+        architecture_class="Gemma3ForConditionalGeneration",
+        precision="bf16",
+        attention_pattern="hybrid_sliding_5to1",
+        ced_b1_mid_compatible=False,
+        ced_b2_kv_compatible=False,
+        nested_text_config=True,
+        min_transformers_version="4.50.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=51.097,
+        vram_bf16_gb=57.5,
+        vram_fp8_gb=31.0,
+        recommended_hardware="colab_g4_96gb",
+        gated="manual",
+        license="gemma",
+        notes="Ungated unsloth mirror verified (51.10 GiB BF16); fits single 96GB Colab G4 with generous headroom.",
+    ),
+    # --- DeepSeek-R1-Distill-Llama Family (8B -> 70B, MIT, ungated) ---
+    "deepseek_r1_llama_8b": LLMSpec(
+        key="deepseek_r1_llama_8b",
+        hf_id="deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
+        ungated_hf_id="deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
+        family="deepseek_r1",
+        scale_ladder="deepseek_r1_llama",
+        params_b=8.03,
+        active_params_b=8.03,
+        hidden_dim=4096,
+        num_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="llama",
+        architecture_class="LlamaForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.43.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=14.958,
+        vram_bf16_gb=17.8,
+        vram_fp8_gb=9.5,
+        recommended_hardware="gpu_48gb",
+        gated="none",
+        license="mit",
+        notes="Reasoning-distilled Llama-3.1-8B; 100% plug-and-play with CedMultimodalLM.",
+    ),
+    "deepseek_r1_llama_70b": LLMSpec(
+        key="deepseek_r1_llama_70b",
+        hf_id="deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+        ungated_hf_id="deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+        family="deepseek_r1",
+        scale_ladder="deepseek_r1_llama",
+        params_b=70.55,
+        active_params_b=70.55,
+        hidden_dim=8192,
+        num_layers=80,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="llama",
+        architecture_class="LlamaForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.45.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=131.417,
+        vram_bf16_gb=145.0,
+        vram_fp8_gb=76.0,
+        recommended_hardware="gpu_4x80gb",
+        gated="none",
+        license="mit",
+        notes="Ungated MIT 70B reasoning LLM; plug-and-play with ShardedCedMultimodalLM on cluster 4xH100 (or 2xH100).",
+    ),
+    # --- Frontier 100B+ Scaling Endpoints ---
+    "llama4_scout_109b": LLMSpec(
+        key="llama4_scout_109b",
+        hf_id="meta-llama/Llama-4-Scout-17B-16E-Instruct",
+        ungated_hf_id="unsloth/Llama-4-Scout-17B-16E-Instruct",
+        family="llama4",
+        scale_ladder="frontier_100b_plus",
+        params_b=108.64,
+        active_params_b=17.00,
+        hidden_dim=5120,
+        num_layers=48,
+        num_attention_heads=40,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="llama4",
+        architecture_class="Llama4ForConditionalGeneration",
+        precision="bf16",
+        attention_pattern="hybrid_irope_moe",
+        ced_b1_mid_compatible=False,
+        ced_b2_kv_compatible=False,
+        nested_text_config=True,
+        min_transformers_version="4.51.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=202.361,
+        vram_bf16_gb=220.0,
+        vram_fp8_gb=118.0,
+        recommended_hardware="gpu_4x80gb",
+        gated="manual",
+        license="llama4",
+        notes="16-expert MoE (1 active + shared); FP8 RedHatAI/Llama-4-Scout-17B-16E-Instruct-FP8-dynamic is 106.77 GiB (>96GB single GPU); cluster 4xH100 fits BF16 cleanly.",
+    ),
+    "mistral_large_2411_123b": LLMSpec(
+        key="mistral_large_2411_123b",
+        hf_id="mistralai/Mistral-Large-Instruct-2411",
+        ungated_hf_id="mistralai/Mistral-Large-Instruct-2411",
+        family="mistral",
+        scale_ladder="frontier_100b_plus",
+        params_b=122.61,
+        active_params_b=122.61,
+        hidden_dim=12288,
+        num_layers=88,
+        num_attention_heads=96,
+        num_key_value_heads=8,
+        head_dim=128,
+        model_type="mistral",
+        architecture_class="MistralForCausalLM",
+        precision="bf16",
+        attention_pattern="full_gqa",
+        ced_b1_mid_compatible=True,
+        ced_b2_kv_compatible=True,
+        nested_text_config=False,
+        min_transformers_version="4.46.0",
+        standard_env_compat=True,
+        local_cache_path=None,
+        weight_gb=228.379,
+        vram_bf16_gb=248.0,
+        vram_fp8_gb=128.0,
+        recommended_hardware="gpu_4x80gb",
+        gated="none",
+        license="mrl",
+        notes="Cleanest 123B dense GQA target for ShardedCedMultimodalLM on cluster 4xH100 (376GB); download model-*.safetensors only (ignore duplicated consolidated-*.safetensors, full repo 456.76 GiB); community FP8 dwetzel/Mistral-Large-Instruct-2411-FP8-Dynamic is 114.96 GiB.",
+    ),
+}
+
+
+SOTA_BENCHMARKS: dict[str, BenchmarkSpec] = {
+    "blink": BenchmarkSpec(
+        key="blink",
+        hf_id="BLINK-Benchmark/BLINK",
+        modality="image",
+        task="visual_perception_14_subtasks",
+        num_rows=3807,
+        download_gb=0.750,
+        eval_only_gb=0.743,
+        gated="none",
+        license="apache-2.0",
+        offline_self_contained=True,
+        recommended_storage="shared_storage",
+        notes="14 hard visual-perception subtasks (relative depth, counting, spatial, jigsaw, forensic); tiny 0.75 GiB self-contained parquet.",
+    ),
+    "pixmo_count": BenchmarkSpec(
+        key="pixmo_count",
+        hf_id="allenai/pixmo-count",
+        modality="image",
+        task="pointing_and_object_counting",
+        num_rows=37996,
+        download_gb=0.005,
+        eval_only_gb=0.001,
+        gated="none",
+        license="odc-by",
+        offline_self_contained=False,
+        recommended_storage="colab_ephemeral",
+        notes="Parquet is 5 MB of image URLs + count labels (images must be fetched online -> fetch on Colab/login node before offline compute).",
+    ),
+    "ocrbench_v2": BenchmarkSpec(
+        key="ocrbench_v2",
+        hf_id="lmms-lab/OCRBench-v2",
+        modality="image",
+        task="dense_ocr_document_reasoning",
+        num_rows=10000,
+        download_gb=4.782,
+        eval_only_gb=4.782,
+        gated="none",
+        license="unknown",
+        offline_self_contained=True,
+        recommended_storage="colab_ephemeral",
+        notes="10,000 embedded-image QA pairs (4.78 GiB); lighter MIT mirror ling99/OCRBench_v2 is 0.921 GiB.",
+    ),
+    "audiocaps": BenchmarkSpec(
+        key="audiocaps",
+        hf_id="OpenSound/AudioCaps",
+        modality="audio",
+        task="audio_captioning",
+        num_rows=51812,
+        download_gb=40.923,
+        eval_only_gb=4.922,
+        gated="none",
+        license="cc-by-nc-4.0",
+        offline_self_contained=True,
+        recommended_storage="colab_ephemeral",
+        notes="Embedded audio parquet; download test/val shards only (4.92 GiB) rather than full 40.92 GiB train+val+test.",
+    ),
+    "msr_vtt": BenchmarkSpec(
+        key="msr_vtt",
+        hf_id="friedrichor/MSR-VTT",
+        modality="video",
+        task="video_captioning_and_retrieval",
+        num_rows=17010,
+        download_gb=2.109,
+        eval_only_gb=2.109,
+        gated="none",
+        license="unknown",
+        offline_self_contained=True,
+        recommended_storage="shared_storage",
+        notes="Best first video benchmark: MSRVTT_Videos.zip is only 2.09 GiB total with 1k test + 9k train JSON splits.",
+    ),
+    "nextqa": BenchmarkSpec(
+        key="nextqa",
+        hf_id="lmms-eval/NExTQA",
+        modality="video",
+        task="causal_temporal_video_qa",
+        num_rows=60608,
+        download_gb=6.044,
+        eval_only_gb=6.044,
+        gated="none",
+        license="unknown",
+        offline_self_contained=True,
+        recommended_storage="colab_ephemeral",
+        notes="Causal & temporal VideoQA (MC + OE splits); 6.04 GiB total archive.",
+    ),
+    "ssv2": BenchmarkSpec(
+        key="ssv2",
+        hf_id="morpheushoc/something-something-v2",
+        modality="video",
+        task="fine_grained_action_recognition",
+        num_rows=None,
+        download_gb=18.139,
+        eval_only_gb=2.000,
+        gated="none",
+        license="custom-research",
+        offline_self_contained=True,
+        recommended_storage="colab_ephemeral",
+        notes="Full archive 18.14 GiB (jxie/something_something_v2 is 18.14 GiB parquet); Nojah/limited_something_something_v2 (8 MB) works for smoke only.",
+    ),
+    "swissprot_clap": BenchmarkSpec(
+        key="swissprot_clap",
+        hf_id="vinesmsuic/SwissProtCLAP",
+        modality="scientific",
+        task="protein_function_description",
+        num_rows=541159,
+        download_gb=0.163,
+        eval_only_gb=0.163,
+        gated="none",
+        license="cc-by-4.0",
+        offline_self_contained=True,
+        recommended_storage="shared_storage",
+        notes="541k protein sequences + curated Swiss-Prot descriptions in 0.163 GiB parquet; ideal pairing for ESM-C.",
+    ),
+    "chebi_20": BenchmarkSpec(
+        key="chebi_20",
+        hf_id="liupf/ChEBI-20-MM",
+        modality="scientific",
+        task="molecule_captioning",
+        num_rows=32998,
+        download_gb=0.127,
+        eval_only_gb=0.006,
+        gated="none",
+        license="mit",
+        offline_self_contained=True,
+        recommended_storage="shared_storage",
+        notes="33k SMILES + text descriptions (CSV 27 MB; image.zip 98 MB); pairs with Uni-Mol2.",
+    ),
+}
+
+
+def get_encoder(key: str) -> EncoderSpec:
+    """Look up a verified encoder by registry key; raises KeyError if unknown."""
+    if key not in SOTA_ENCODERS:
+        raise KeyError(f"unknown encoder key {key!r}; valid={sorted(SOTA_ENCODERS)}")
+    return SOTA_ENCODERS[key]
+
+
+def get_llm(key: str) -> LLMSpec:
+    """Look up a verified target LLM by registry key; raises KeyError if unknown."""
+    if key not in SOTA_LLMS:
+        raise KeyError(f"unknown LLM key {key!r}; valid={sorted(SOTA_LLMS)}")
+    return SOTA_LLMS[key]
+
+
+def get_benchmark(key: str) -> BenchmarkSpec:
+    """Look up a verified benchmark by registry key; raises KeyError if unknown."""
+    if key not in SOTA_BENCHMARKS:
+        raise KeyError(f"unknown benchmark key {key!r}; valid={sorted(SOTA_BENCHMARKS)}")
+    return SOTA_BENCHMARKS[key]
+
+
+def encoders_by_modality(modality: Modality, *, ungated_only: bool = False) -> list[EncoderSpec]:
+    """Return encoders for a modality sorted by parameter count ascending."""
+    if modality not in ("image", "video", "audio", "medical", "scientific"):
+        raise ValueError(f"unsupported modality: {modality!r}")
+    out = [
+        spec
+        for spec in SOTA_ENCODERS.values()
+        if spec.modality == modality and (not ungated_only or spec.has_ungated_mirror)
+    ]
+    return sorted(out, key=lambda s: (s.params_m, s.key))
+
+
+def encoder_scale_ladder(ladder: str) -> list[EncoderSpec]:
+    """Return ordered scale ladder for a named encoder family; raises KeyError if unknown."""
+    items = [spec for spec in SOTA_ENCODERS.values() if spec.scale_ladder == ladder]
+    if not items:
+        valid = sorted({s.scale_ladder for s in SOTA_ENCODERS.values() if s.scale_ladder is not None})
+        raise KeyError(f"unknown encoder scale ladder {ladder!r}; valid={valid}")
+    return sorted(items, key=lambda s: (s.scale_rank, s.params_m))
+
+
+def llm_scale_ladder(ladder: str) -> list[LLMSpec]:
+    """Return ordered scale ladder for a named LLM family; raises KeyError if unknown."""
+    items = [spec for spec in SOTA_LLMS.values() if spec.scale_ladder == ladder]
+    if not items:
+        valid = sorted({s.scale_ladder for s in SOTA_LLMS.values()})
+        raise KeyError(f"unknown LLM scale ladder {ladder!r}; valid={valid}")
+    return sorted(items, key=lambda s: (s.params_b, s.key))
+
+
+def llms_fitting_vram(
+    vram_budget_gb: float,
+    *,
+    precision: PrecisionKind = "bf16",
+    ced_b1_only: bool = False,
+    ungated_only: bool = False,
+) -> list[LLMSpec]:
+    """Return LLMs whose estimated VRAM fits within vram_budget_gb, sorted by size ascending."""
+    _require_pos_float("vram_budget_gb", vram_budget_gb)
+    if precision not in ("bf16", "fp8"):
+        raise ValueError(f"unsupported precision: {precision!r}")
+    out = [
+        spec
+        for spec in SOTA_LLMS.values()
+        if spec.vram_gb(precision) <= vram_budget_gb
+        and (not ced_b1_only or spec.ced_b1_mid_compatible)
+        and (not ungated_only or spec.ungated_hf_id is not None)
+    ]
+    return sorted(out, key=lambda s: (s.params_b, s.key))
