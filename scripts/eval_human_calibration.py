@@ -28,7 +28,7 @@ import statistics
 import tempfile
 from typing import Any, Sequence
 
-JUDGE_FAMILIES: tuple[str, ...] = ("deepseek", "gptoss", "nemotron")
+JUDGE_FAMILIES: tuple[str, ...] = ("glm", "deepseek")
 VALID_SCORES: tuple[int, ...] = (0, 1, 2)
 BW_CELL_ALIASES: frozenset[str] = frozenset({"bures_wasserstein", "bw", "matched"})
 SH_CELL_ALIASES: frozenset[str] = frozenset({"shuffled", "shuffled_bw", "sh"})
@@ -49,8 +49,7 @@ WILSON_Z_95: float = 1.959963984540054
 
 _DOMAIN_LABEL_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "deepseek",
-    "gptoss",
-    "gpt-oss",
+    "glm",
     "nemotron",
     "bures",
     "wasserstein",
@@ -64,7 +63,6 @@ _DOMAIN_LABEL_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "llama",
     "olmo",
     "284b",
-    "120b",
     "27b",
     "nsd",
     "subj05",
@@ -247,9 +245,8 @@ def default_strata_config(evidence_root: Path | None = None) -> list[dict[str, A
             "arm": "ov2l_l13_q35_27b",
             "domain_label": "Image Caption",
             "judge_files": {
+                "glm": str(root / "runs/vision_ov2l_q35_27b/glm/blind_judge_items.jsonl"),
                 "deepseek": str(root / "runs/vision_ov2l_q35_27b/deepseek/blind_judge_items.jsonl"),
-                "gptoss": str(root / "runs/vision_ov2l_q35_27b/gptoss/blind_judge_items.jsonl"),
-                "nemotron": str(root / "runs/vision_ov2l_q35_27b/nemotron/blind_judge_items.jsonl"),
             },
         },
         {
@@ -257,18 +254,17 @@ def default_strata_config(evidence_root: Path | None = None) -> list[dict[str, A
             "arm": "d3l_l13_q35_27b",
             "domain_label": "Image Caption",
             "judge_files": {
+                "glm": str(root / "runs/vision_d3l_q35_27b/glm/blind_judge_items.jsonl"),
                 "deepseek": str(root / "runs/vision_d3l_q35_27b/deepseek/blind_judge_items.jsonl"),
-                "gptoss": str(root / "runs/vision_d3l_q35_27b/gptoss/blind_judge_items.jsonl"),
-                "nemotron": str(root / "runs/vision_d3l_q35_27b/nemotron/blind_judge_items.jsonl"),
             },
         },
         {
-            "stratum": "audio_dasheng232k_q35_27b",
-            "arm": "dasheng_06b_232k_l13_q35_27b",
+            "stratum": "audio_dasheng_q35_27b",
+            "arm": "dasheng_06b_l13_q35_27b",
             "domain_label": "Audio Caption",
             "judge_files": {
-                "deepseek": str(root / "runs/audio_dasheng232k_q35_27b/deepseek/blind_judge_items.jsonl"),
-                "gptoss": str(root / "runs/audio_dasheng232k_q35_27b/gptoss/blind_judge_items.jsonl"),
+                "glm": str(root / "runs/audio_dasheng_q35_27b/glm/blind_judge_items.jsonl"),
+                "deepseek": str(root / "runs/audio_dasheng_q35_27b/deepseek/blind_judge_items.jsonl"),
             },
         },
         {
@@ -276,9 +272,8 @@ def default_strata_config(evidence_root: Path | None = None) -> list[dict[str, A
             "arm": "vjepa21_l13_q35_27b",
             "domain_label": "Video Caption",
             "judge_files": {
+                "glm": str(root / "runs/video_vjepa21_q35_27b/glm/blind_judge_items.jsonl"),
                 "deepseek": str(root / "runs/video_vjepa21_q35_27b/deepseek/blind_judge_items.jsonl"),
-                "gptoss": str(root / "runs/video_vjepa21_q35_27b/gptoss/blind_judge_items.jsonl"),
-                "nemotron": str(root / "runs/video_vjepa21_q35_27b/nemotron/blind_judge_items.jsonl"),
             },
         },
         {
@@ -286,9 +281,8 @@ def default_strata_config(evidence_root: Path | None = None) -> list[dict[str, A
             "arm": "nsd_subj05_jepa_q35_27b",
             "domain_label": "fMRI Caption",
             "judge_files": {
+                "glm": str(root / "runs/fmri_nsd_subj05_jepa_q35_27b/glm/blind_judge_items.jsonl"),
                 "deepseek": str(root / "runs/fmri_nsd_subj05_jepa_q35_27b/deepseek/blind_judge_items.jsonl"),
-                "gptoss": str(root / "runs/fmri_nsd_subj05_jepa_q35_27b/gptoss/blind_judge_items.jsonl"),
-                "nemotron": str(root / "runs/fmri_nsd_subj05_jepa_q35_27b/nemotron/blind_judge_items.jsonl"),
             },
         },
     ]
@@ -1318,7 +1312,7 @@ def render_calibration_markdown(report: dict[str, Any]) -> str:
 
     lines.append("\n## 2. Human vs LLM Judge Family Calibration\n")
     lines.append(
-        "| Judge Family | N | QWK | κ(`>=1`) | κ(`=2`) | κ(3-class) | Exact Agree | Spearman ρ | Dir Flips (`>=1` / `=2`) |"
+        "| Judge Family | N | QWK | kappa(`>=1`) | kappa(`=2`) | kappa(3-class) | Exact Agree | Spearman rho | Dir Flips (`>=1` / `=2`) |"
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for fam in JUDGE_FAMILIES:
@@ -1336,12 +1330,12 @@ def render_calibration_markdown(report: dict[str, Any]) -> str:
     if iaa is not None:
         lines.append("\n## 3. Multi-Rater Inter-Annotator Agreement\n")
         lines.append(
-            f"- **Raters**: `{iaa['n_raters']}` | **Fleiss' κ (3-class)**: `{_fmt_opt(iaa['fleiss_kappa_3way'])}` | "
-            f"**Fleiss' κ (`>=1`)**: `{_fmt_opt(iaa['fleiss_kappa_ge1'])}` | "
-            f"**Fleiss' κ (`=2`)**: `{_fmt_opt(iaa['fleiss_kappa_eq2'])}` | "
+            f"- **Raters**: `{iaa['n_raters']}` | **Fleiss' kappa (3-class)**: `{_fmt_opt(iaa['fleiss_kappa_3way'])}` | "
+            f"**Fleiss' kappa (`>=1`)**: `{_fmt_opt(iaa['fleiss_kappa_ge1'])}` | "
+            f"**Fleiss' kappa (`=2`)**: `{_fmt_opt(iaa['fleiss_kappa_eq2'])}` | "
             f"**Mean Pairwise QWK**: `{_fmt_opt(iaa['mean_pairwise_qwk'])}`\n"
         )
-        lines.append("| Rater Pair | N | QWK | κ(`>=1`) | κ(`=2`) | κ(3-class) | Exact Agree |")
+        lines.append("| Rater Pair | N | QWK | kappa(`>=1`) | kappa(`=2`) | kappa(3-class) | Exact Agree |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|")
         for pair_name, pv in sorted(iaa["pairwise_qwk"].items()):
             lines.append(

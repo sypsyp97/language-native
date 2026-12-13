@@ -21,11 +21,13 @@ import urllib.error
 import urllib.request
 
 DEFAULT_API_URL = "https://api.blablador.fz-juelich.de/v1/chat/completions"
-DEFAULT_MODEL = "deepseek-v4.1-flash-at-hzdr"
-FALLBACK_MODEL = "alias-deepseek-v41-flash-booster"
+DEFAULT_MODEL = "glm-5-3-flash-low"
+SECONDARY_MODEL = "deepseek-v4.1-flash-at-hzdr"
+CALIBRATED_DUAL_JUDGES: tuple[str, str] = (DEFAULT_MODEL, SECONDARY_MODEL)
+FALLBACK_MODEL = ""
 VALID_REASONING_EFFORTS = ("low", "high", "xhigh", "max")
-RUBRIC_VERSION = "v1"
-DEFAULT_BATCH_SIZE = 25
+RUBRIC_VERSION = "v3"
+DEFAULT_BATCH_SIZE = 50
 DEFAULT_MAX_RPM = 18.0
 DEFAULT_N_BOOT = 10000
 DEFAULT_SEED = 42
@@ -76,7 +78,8 @@ def is_deepseek_model(model_name: str) -> bool:
 
 def uses_top_level_reasoning_effort(model_name: str, *, force_top_level: bool = False) -> bool:
     """Return True when payload should use top-level `reasoning_effort` instead of `chat_template_kwargs`."""
-    return bool(force_top_level) or ("gpt-oss" in str(model_name).lower())
+    del model_name
+    return bool(force_top_level)
 
 
 def resolve_effective_fallback_model(
@@ -85,21 +88,13 @@ def resolve_effective_fallback_model(
     *,
     fallback_explicit: bool = False,
 ) -> str:
-    """Resolve fallback model with strict anti-contamination for non-DeepSeek judges.
-
-    DeepSeek defaults to FALLBACK_MODEL unless overridden; non-DeepSeek models NEVER
-    silently fall back to DeepSeek booster unless explicitly passed via --fallback-model.
-    """
-    if is_deepseek_model(active_model):
-        return FALLBACK_MODEL if fallback_model is None else str(fallback_model).strip()
+    """Resolve optional fallback judge model without silent cross-family switching."""
+    del active_model
     if fallback_explicit and fallback_model is not None:
         return str(fallback_model).strip()
     if fallback_model is None:
         return ""
-    fb = str(fallback_model).strip()
-    if not fb or fb == FALLBACK_MODEL or is_deepseek_model(fb):
-        return ""
-    return fb
+    return str(fallback_model).strip()
 
 
 def build_chat_template_kwargs(*, enable_thinking: bool, reasoning_effort: str) -> dict[str, Any]:
@@ -1108,7 +1103,7 @@ def run_blind_judge(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Blind pooled semantic grounding judge over samples JSON files.")
-    parser.add_argument("--inputs", nargs="+", default=None, help="One or more v2/v2 samples JSON paths.")
+    parser.add_argument("--inputs", nargs="+", default=None, help="One or more samples JSON paths.")
     parser.add_argument("--compare-a", default=None, help="Baseline samples JSON for paired cross-run comparison.")
     parser.add_argument("--compare-b", default=None, help="Candidate samples JSON for paired cross-run comparison.")
     parser.add_argument("--label-a", default="compare_a", help="Run label for --compare-a.")

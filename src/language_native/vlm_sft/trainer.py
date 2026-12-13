@@ -1025,7 +1025,7 @@ def main(
             llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         llm.train()
 
-        # 3. Vision encoder (100% FROZEN) — fail closed on missing ckpt/warmstart paths & arm semantics!
+        # 3. Vision encoder (100% FROZEN): fail closed on missing ckpt/warmstart paths & arm semantics!
         vis_dim = 1024
         head_ortho_q: Tensor | None = None
         v_state: Mapping[str, Any] | None = None

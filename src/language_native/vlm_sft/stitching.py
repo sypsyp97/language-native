@@ -1,6 +1,6 @@
 """vlm-sft: Unified 9-Arm VLM Stitching Connectors, Mid-Layer Out-of-Place Splice, Native LoRA & Chat Formatters.
 
-Implements all frozen architectural contracts from `vlm_stitching_spec.md` (§1, §3):
+Implements all architectural contracts for the 9-arm VLM stitching benchmark:
   - All 10 stitching connectors (Arms 1-8 + 9a/9b):
       1. `llava_mlp`          : 2-layer GELU MLP @ L=0
       2. `vjepa_lm_spectral`  : FP32 parameter-free LN -> FP32 SpectralStats PCA whitening
@@ -8,14 +8,14 @@ Implements all frozen architectural contracts from `vlm_stitching_spec.md` (§1,
                                 learned (t, y, x) pos embed @ L=0
       3. `deepstack_l12`      : 3-strata {L8, L16, L24} mergers; primary @ L=12 + residual @ L=12,13
       4. `lit_mlp`            : 2-layer GELU MLP @ L=0 on LiT/SigLIP pre-aligned V-JEPA 2.1
-      5. `ln_dual_l12_bw`     : OURS — `v_L12 = (h_s @ W_s^T + b_s) + alpha_p * MLP_p(LN(h_p))`
+      5. `ln_dual_l12_bw`     : OURS - `v_L12 = (h_s @ W_s^T + b_s) + alpha_p * MLP_p(LN(h_p))`
                                 with closed-form pure-text BW warm-start `(W_s, b_s)` and
                                 `MLP_p.fc2 = (0, 0), alpha_p = 1.0` (avoids dead 2nd-order saddle!)
       6. `perceiver_qformer`  : 2-layer CrossAttn + FFN resampler (144 img / 512 vid queries) @ L=0
       7. `flamingo_xattn`     : 6 zero-init tanh-gated cross-attention blocks after L[5,11,17,23,29,35]
       8. `ridge_warm_l12`     : Stock V-JEPA 2.1 closed-form ridge warm-start + zero-init residual @ L=12
-      9. `ln_l0`              : Arm 9a — Language-Native V-JEPA 2.1 + 2-layer MLP @ L=0
-     10. `ln_hs_only_l12`     : Arm 9b — Language-Native V-JEPA 2.1 + H_s BW-init branch ONLY @ L=12
+      9. `ln_l0`              : Arm 9a - Language-Native V-JEPA 2.1 + 2-layer MLP @ L=0
+     10. `ln_hs_only_l12`     : Arm 9b - Language-Native V-JEPA 2.1 + H_s BW-init branch ONLY @ L=12
   - Out-of-place `MidLayerVisualSpliceHook` (`forward_pre_hook` on `layers[L]`):
       * Zero in-place mutation (`torch.where` / out-of-place scatter) so `use_reentrant=False`
         gradient checkpointing + frozen `layers[0:L]` cleanly propagates gradients into visual
@@ -330,7 +330,7 @@ class VjepaLmSpectralConnector(nn.Module):
 
 
 class DeepStackMidLayerConnector(nn.Module):
-    """Arm 3: 3-strata `{L8, L16, L24}` mergers — primary @ L=12, residual additions @ L=12 and L=13."""
+    """Arm 3: 3-strata `{L8, L16, L24}` mergers - primary @ L=12, residual additions @ L=12 and L=13."""
 
     def __init__(self, in_dim: int = 1024, llm_dim: int = 2560, num_strata: int = 3) -> None:
         super().__init__()
@@ -911,7 +911,7 @@ def format_sft_turn(
     is_text_replay: bool = False,
     reasoning_think: str = "",
 ) -> tuple[str, str]:
-    """Return `(prefix_masked_text, target_loss_text)` per §1.4 frozen prompting contract.
+    """Return `(prefix_masked_text, target_loss_text)` per the VLM SFT prompting contract.
 
     - Multimodal SFT (`is_text_replay=False`): always passes empty think and masks everything
       up to and including `</ifm|think>` (loss ONLY on `{answer}{eos}`).

@@ -1,1 +1,81 @@
-"""Mid-layer splicing adapters across LLM families."""
+"""Mid-layer splicing adapters across Transformer, hybrid, MoE, and non-AR LLM families."""
+
+from __future__ import annotations
+
+from language_native.splicing.base import CedConfig, CedMultimodalLM
+from language_native.splicing.hyper_connections import score_pmi_mcq, splice_hyper_connection_streams
+from language_native.splicing.non_ar import (
+    FLUNG_DEFAULT_BLOCK_SIZE,
+    LLADA_DEFAULT_MASK_ID,
+    LLADA_DEFAULT_SPLIT_LAYER,
+    build_flung_splice_masks,
+    build_llada_pre_splice_bias,
+    flung_forward_decode_spliced,
+    flung_prefill_spliced,
+    llada_forward_spliced,
+    select_non_ar_mid_layer,
+)
+from language_native.splicing.qwen4_hybrid import (
+    DEFAULT_AUDIO_PLUGIN_DELIMITER,
+    QWEN4_AUDIO_PLUGIN_SPLIT_LAYER,
+    QWEN4_GDN_SPLIT_LAYER,
+    QWEN4_HC_COUNT,
+    QWEN4_QSA_SPLIT_LAYER,
+    QWEN4_VISION_END_TOKEN,
+    QWEN4_VISION_END_TOKEN_ID,
+    QWEN4_VISION_START_TOKEN,
+    QWEN4_VISION_START_TOKEN_ID,
+    MultiStreamBWProjector,
+    build_qwen4_audio_plugin_inputs,
+    build_qwen4_vdelim_prompt,
+    find_qwen4_audio_plugin_pos,
+    resolve_qwen4_vision_delimiter_ids,
+    splice_qwen4_hc_streams,
+    validate_qwen4_split_layer,
+)
+from language_native.splicing.vlm_audio_omni import (
+    apply_audio_delimiter,
+    format_prompt_with_splice_marker,
+    is_audio_meta_complaint,
+    normalize_audio_delimiter,
+    pool_audio_tokens_masked,
+    validate_modality_token_grids,
+)
+
+__all__ = [
+    "CedConfig",
+    "CedMultimodalLM",
+    "DEFAULT_AUDIO_PLUGIN_DELIMITER",
+    "FLUNG_DEFAULT_BLOCK_SIZE",
+    "LLADA_DEFAULT_MASK_ID",
+    "LLADA_DEFAULT_SPLIT_LAYER",
+    "MultiStreamBWProjector",
+    "QWEN4_AUDIO_PLUGIN_SPLIT_LAYER",
+    "QWEN4_GDN_SPLIT_LAYER",
+    "QWEN4_HC_COUNT",
+    "QWEN4_QSA_SPLIT_LAYER",
+    "QWEN4_VISION_END_TOKEN",
+    "QWEN4_VISION_END_TOKEN_ID",
+    "QWEN4_VISION_START_TOKEN",
+    "QWEN4_VISION_START_TOKEN_ID",
+    "apply_audio_delimiter",
+    "build_flung_splice_masks",
+    "build_llada_pre_splice_bias",
+    "build_qwen4_audio_plugin_inputs",
+    "build_qwen4_vdelim_prompt",
+    "find_qwen4_audio_plugin_pos",
+    "flung_forward_decode_spliced",
+    "flung_prefill_spliced",
+    "format_prompt_with_splice_marker",
+    "is_audio_meta_complaint",
+    "llada_forward_spliced",
+    "normalize_audio_delimiter",
+    "pool_audio_tokens_masked",
+    "resolve_qwen4_vision_delimiter_ids",
+    "score_pmi_mcq",
+    "select_non_ar_mid_layer",
+    "splice_hyper_connection_streams",
+    "splice_qwen4_hc_streams",
+    "validate_modality_token_grids",
+    "validate_qwen4_split_layer",
+]

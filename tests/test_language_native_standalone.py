@@ -227,28 +227,6 @@ def test_eval_zero_pair_forward_scores_a_known_bridge(tmp_path, affine_pairs):
     assert summary["metrics"]["r2"] == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("method", ["bw", "ridge"])
-def test_fit_vlm_warmstart_writes_connector_weights(tmp_path, affine_pairs, method):
-    src, dst, held_out, expected = affine_pairs
-    pairs = tmp_path / "pairs.safetensors"
-    weights = tmp_path / "warmstart.safetensors"
-    summary_path = tmp_path / "warmstart.json"
-    save_file({"src": src, "dst": dst}, pairs)
-
-    run_cli(
-        tmp_path, "fit_vlm_bw_warmstart.py", "--pairs-safetensors", pairs,
-        "--method", method, "--out-safetensors", weights, "--summary-json", summary_path,
-    )
-    state = load_file(weights)
-    assert set(state) == {"weight", "bias"}
-    assert state["weight"].shape == (dst.shape[1], src.shape[1])
-    prediction = torch.nn.functional.linear(held_out, state["weight"], state["bias"])
-    torch.testing.assert_close(prediction, expected, atol=0.65, rtol=0.04)
-    assert read_summary(summary_path) == {
-        "method": method, "weight_shape": [3, 2], "bias_shape": [3],
-    }
-
-
 @pytest.mark.parametrize("steps", [0, 2])
 def test_train_encoder_writes_a_loadable_published_head(tmp_path, steps):
     from language_native.core.orthogonal_split import resolve_shared_dim

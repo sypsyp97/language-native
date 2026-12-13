@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orthogonal-split head training CLI on precomputed features with the published step objective."""
+"""Orthogonal-split head training CLI on precomputed features with the v3 unit-weighted (1:1:1) objective."""
 
 from __future__ import annotations
 
@@ -12,20 +12,16 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
 from language_native.core.orthogonal_split import EtaForcingConfig, EtaForcingHead, resolve_shared_dim
-from language_native.core.step_objective import (
-    PUBLISHED_FIXED_STEP_KWARGS,
-    PUBLISHED_STEP_CONFIG,
-    compute_step_losses,
-)
+from language_native.core.step_objective import PUBLISHED_STEP_CONFIG, compute_step_losses
 from language_native.core.utils import atomic_write_json
 
-# The published trainer pools student and teacher tokens to at most this count before the step objective.
+# Student and teacher tokens are pooled to at most this count before the step objective.
 MAX_ALIGN_TOKENS = 256
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Train the orthogonal-split head on precomputed features with the published step objective."
+        description="Train the orthogonal-split head on precomputed features with the unit-weighted (1:1:1) objective."
     )
     p.add_argument(
         "--features-safetensors",
@@ -41,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optimizer updates (>= 0). With 0 the objective is evaluated once and the head is not updated.",
     )
     p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--delta", type=float, default=float(PUBLISHED_STEP_CONFIG["delta"]))
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out-ckpt", type=Path, required=True)
     p.add_argument("--summary-json", type=Path, default=None)
@@ -52,13 +49,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.steps < 0:
         parser.error(f"--steps must be >= 0, got {args.steps}")
+    if args.delta <= 0.0 or not math.isfinite(float(args.delta)):
+        parser.error(f"--delta must be finite and > 0, got {args.delta}")
     torch.manual_seed(int(args.seed))
     data = load_file(str(args.features_safetensors), device="cpu")
     x_enc = data["x_enc"].float()
     h_teacher = data["h_teacher"].float() if "h_teacher" in data else x_enc
     y_text = data["y_text"].float()
     if x_enc.ndim != 3 or y_text.ndim != 3 or int(y_text.shape[0]) != int(x_enc.shape[0]):
-        parser.error(f"x_enc (B, N, D) and y_text (B, T, Dt) required, got {tuple(x_enc.shape)} and {tuple(y_text.shape)}")
+        parser.error(
+            f"x_enc (B, N, D) and y_text (B, T, Dt) required, got {tuple(x_enc.shape)} and {tuple(y_text.shape)}"
+        )
     if h_teacher.shape != x_enc.shape:
         parser.error(f"h_teacher shape {tuple(h_teacher.shape)} != x_enc shape {tuple(x_enc.shape)}")
     bsz = int(x_enc.shape[0])
@@ -73,8 +74,6 @@ def main(argv: list[str] | None = None) -> int:
         h_teacher = F.adaptive_avg_pool1d(h_teacher.transpose(1, 2), MAX_ALIGN_TOKENS).transpose(1, 2)
 
     cfg = PUBLISHED_STEP_CONFIG
-    hparams = dict(cfg["hparams"])
-    arm = hparams.pop("arm")
     enc_dim = int(x_enc.shape[-1])
     txt_dim = int(y_text.shape[-1])
     head = EtaForcingHead(
@@ -90,18 +89,16 @@ def main(argv: list[str] | None = None) -> int:
     n_updates = int(args.steps)
     for step in range(max(n_updates, 1)):
         losses = compute_step_losses(
-            arm,
             head,
             x_enc,
             h_teacher,
             y_text,
             y_mask,
             paired_mask,
-            eta_target=float(cfg["eta_target"]),
-            loss_balance=cfg["loss_balance"],
-            profile_ssl_delta=float(cfg["profile_ssl_delta"]),
-            **PUBLISHED_FIXED_STEP_KWARGS,
-            **hparams,
+            delta=float(args.delta),
+            ot_iters=int(cfg["ot_iters"]),
+            ot_tau_a=float(cfg["ot_tau_a"]),
+            ot_tau_b=float(cfg["ot_tau_b"]),
         )
         if not bool(torch.isfinite(losses["loss_total"])):
             raise FloatingPointError(f"non-finite loss_total at step {step}")
@@ -109,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             opt.zero_grad(set_to_none=True)
             losses["loss_total"].backward()
             opt.step()
-    # Non-finite diagnostic terms are written as JSON null.
+
     final_losses: dict[str, float | None] = {}
     for key, val in losses.items():
         if key.startswith("loss_"):
@@ -122,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             args.summary_json,
             {
                 **cfg,
+                "delta": float(args.delta),
                 "steps": n_updates,
                 "final_losses": final_losses,
                 "enc_dim": enc_dim,
@@ -129,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
     print(
-        f"[train-encoder] steps={n_updates} loss_total={final_losses['loss_total']:.4f} saved={args.out_ckpt}",
+        f"[train-encoder] recipe=unit_weighted steps={n_updates} loss_total={final_losses['loss_total']:.4f} "
+        f"saved={args.out_ckpt}",
         flush=True,
     )
     return 0

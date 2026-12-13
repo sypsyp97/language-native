@@ -32,6 +32,8 @@ __all__ = [
     "portal_audit",
     "fit_portal_map",
     "text_bridge_eval",
+    "modality_attention_log_bias",
+    "build_mass_invariant_sdpa_mask",
 ]
 
 DEFAULT_RIDGE_ALPHAS: tuple[float, ...] = tuple(10.0 ** (k / 2.0) for k in range(-6, 15))
@@ -1220,3 +1222,55 @@ def text_bridge_eval(
         "bridge_alpha": float(fit["alpha"]),
         "bridge_loo_mse": float(fit["loo_mse"]),
     }
+
+
+def modality_attention_log_bias(
+    stream_lengths: int | Sequence[int],
+    m_ref: float = 1.0,
+    *,
+    normalize_across_streams: bool = True,
+    stream_weights: Sequence[float] | None = None,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Proposition 1 closed-form key-column logit bias -log(K_s / K_ref) + log(w_s)."""
+    from language_native.core.math_upgrades import modality_attention_log_bias as _bias
+
+    return _bias(
+        stream_lengths,
+        m_ref=m_ref,
+        normalize_across_streams=normalize_across_streams,
+        stream_weights=stream_weights,
+        dtype=dtype,
+        device=device,
+    )
+
+
+def build_mass_invariant_sdpa_mask(
+    q_pos: Tensor,
+    k_pos: Tensor,
+    key_valid: Tensor | None,
+    *,
+    insert_pos: int,
+    stream_lengths: int | Sequence[int] | None = None,
+    key_bias: Tensor | None = None,
+    m_ref: float = 1.0,
+    normalize_across_streams: bool = True,
+    stream_weights: Sequence[float] | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Proposition 1 additive causal SDPA mask with modality attention-mass logit bias."""
+    from language_native.core.math_upgrades import build_mass_invariant_sdpa_mask as _mask
+
+    return _mask(
+        q_pos,
+        k_pos,
+        key_valid,
+        insert_pos=insert_pos,
+        stream_lengths=stream_lengths,
+        key_bias=key_bias,
+        m_ref=m_ref,
+        normalize_across_streams=normalize_across_streams,
+        stream_weights=stream_weights,
+        dtype=dtype,
+    )

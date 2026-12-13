@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "language-native"
-version = "2.0.0"
-description = "Language-Native Encoders: Orthogonal Geometry for Bidirectional Zero-Pair Cross-Modal Interfaces"
+version = "3.0.0"
+description = "Language-Native Encoders (v3): Unit-Weighted Orthogonal Subspaces for Bidirectional Zero-Pair Cross-Modal Interfaces"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"

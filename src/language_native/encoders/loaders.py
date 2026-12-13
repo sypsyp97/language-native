@@ -46,6 +46,7 @@ __all__ = [
     "list_supported_sota_adapters",
     "wrap_split_sota_encoder",
     "build_split_sota_encoder",
+    "load_cradio_direct_safetensors",
 ]
 
 ESMC_PURE_TORCH_MIRRORS: dict[str, str] = {
@@ -1391,45 +1392,15 @@ class SplitTipsv2HfEncoder(SplitSotaEncoder):
 
 
 SUPPORTED_SOTA_ADAPTERS: dict[str, type[SplitSotaEncoder]] = {
-    # Image Pure SSL Scale Ladder (DINOv3 + DINOv2)
-    "dinov3_vits16": SplitTimmEvaEncoder,
     "dinov3_vitb16": SplitTimmEvaEncoder,
     "dinov3_vitl16": SplitHfDinov3Encoder,
-    "dinov3_vith16plus": SplitHfDinov3Encoder,
-    "dinov2_vitl14": SplitHfVitEncoder,
-    "ijepa_vith14_1k": SplitIJepaEncoder,
-    # Image Non-SSL SOTA Baselines
-    "c_radiov4_so400m": SplitCRadioV4Encoder,
-    "c_radiov4_h": SplitCRadioV4Encoder,
-    "pe_core_l14_336": SplitTimmEvaEncoder,
-    "pe_spatial_l14_448": SplitTimmEvaEncoder,
-    "pe_spatial_g14_448": SplitTimmEvaEncoder,
-    "siglip2_so400m_384": SplitHfVitEncoder,
-    "tipsv2_vitb14": SplitTimmEvaEncoder,
-    "tipsv2_vitl14": SplitTimmEvaEncoder,
-    "tipsv2_so400m14": SplitTimmEvaEncoder,
-    "tipsv2_vitg14": SplitTimmEvaEncoder,
     "openvision2_vitl14_224": SplitOpenClipVitEncoder,
-    # Video World Model SSL Scale Ladder (V-JEPA 2 & 2.1)
-    "vjepa2_vitl": SplitVjepa2Encoder,
-    "vjepa2_vith": SplitVjepa2Encoder,
-    "vjepa2_vitg": SplitVjepa2Encoder,
+    "c_radiov3_l": SplitCRadioV4Encoder,
+    "pe_spatial_l14_448": SplitTimmEvaEncoder,
+    "tipsv2_vitl14": SplitTimmEvaEncoder,
+    "siglip2_vitl16_512": SplitHfVitEncoder,
     "vjepa2_1_vitl_384": SplitVjepa2Encoder,
-    "vjepa2_1_vitg_384": SplitVjepa2Encoder,
-    # Audio Pure SSL Scale Ladders (Dasheng + EAT)
-    "dasheng_base": SplitDashengEncoder,
     "dasheng_0_6b": SplitDashengEncoder,
-    "dasheng_1_2b": SplitDashengEncoder,
-    "eat_base": SplitEatSotaEncoder,
-    "eat_large": SplitEatSotaEncoder,
-    # Medical
-    "rad_dino": SplitHfVitEncoder,
-    "rad_dino_maira2": SplitHfVitEncoder,
-    "medsiglip_448": SplitHfVitEncoder,
-    "uni2_h": SplitTimmEvaEncoder,
-    # Scientific (ESM-C protein language models)
-    "esmc_300m": SplitEsmcEncoder,
-    "esmc_600m": SplitEsmcEncoder,
 }
 
 # Validate at import time that every adapter key exists in the verified registry.
@@ -1442,7 +1413,7 @@ def list_supported_sota_adapters(*, modality: Modality | None = None) -> list[st
     """Return supported encoder registry keys, optionally filtered by modality."""
     if modality is None:
         return list(SUPPORTED_SOTA_ADAPTERS.keys())
-    if modality not in ("image", "video", "audio", "medical", "scientific"):
+    if modality not in ("image", "video", "audio", "fmri", "timeseries"):
         raise ValueError(f"unsupported modality: {modality!r}")
     return [k for k in SUPPORTED_SOTA_ADAPTERS if SOTA_ENCODERS[k].modality == modality]
 
@@ -1634,6 +1605,15 @@ def _load_backbone(
         vision_tower.load_state_dict(state_dict, strict=True)
         return vision_tower
 
+    if spec.loader == "direct_safetensors":
+        src_path = Path(source)
+        if not src_path.is_dir():
+            from huggingface_hub import snapshot_download
+
+            src_path = Path(snapshot_download(source, local_files_only=local_files_only))
+        model = load_cradio_direct_safetensors(src_path, local_files_only=local_files_only)
+        return model.to(dtype=dtype) if dtype is not None else model
+
     if spec.loader in ("transformers", "custom_remote_code"):
         import transformers
         from transformers import AutoModel
@@ -1667,6 +1647,52 @@ def _load_backbone(
         return AutoModel.from_pretrained(source, **load_kwargs)
 
     raise ValueError(f"{spec.key}: unsupported loader {spec.loader!r}")
+
+
+def load_cradio_direct_safetensors(
+    model_dir: str | Path,
+    *,
+    local_files_only: bool = True,
+) -> nn.Module:
+    """Load C-RADIOv3-L directly from AutoConfig + safetensors without transformers 5.x meta-init conflicts."""
+    import json
+    from safetensors.torch import load_file as safetensors_load_file
+    from transformers import AutoConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    src = Path(model_dir)
+    if not src.is_dir():
+        raise FileNotFoundError(f"C-RADIO model directory does not exist: {src}")
+    cfg = AutoConfig.from_pretrained(str(src), trust_remote_code=True, local_files_only=bool(local_files_only))
+    auto_map = getattr(cfg, "auto_map", None) or {}
+    class_ref = auto_map.get("AutoModel")
+    if not class_ref:
+        raise RuntimeError(f"Missing auto_map['AutoModel'] in {src / 'config.json'}")
+    model_cls = get_class_from_dynamic_module(class_ref, str(src), local_files_only=bool(local_files_only))
+    model = model_cls(cfg)
+
+    state_dict: dict[str, Tensor] = {}
+    st_single = src / "model.safetensors"
+    st_index = src / "model.safetensors.index.json"
+    if st_single.is_file():
+        state_dict = safetensors_load_file(str(st_single), device="cpu")
+    elif st_index.is_file():
+        idx_data = json.loads(st_index.read_text(encoding="utf-8"))
+        weight_map = idx_data.get("weight_map") or {}
+        for shard_name in sorted(set(weight_map.values())):
+            shard_path = src / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing safetensors shard {shard_path}")
+            state_dict.update(safetensors_load_file(str(shard_path), device="cpu"))
+    else:
+        st_shards = sorted(src.glob("*.safetensors"))
+        if not st_shards:
+            raise FileNotFoundError(f"No .safetensors weight files found in {src}")
+        for shard_path in st_shards:
+            state_dict.update(safetensors_load_file(str(shard_path), device="cpu"))
+
+    model.load_state_dict(state_dict, strict=True)
+    return model.eval()
 
 
 def build_split_sota_encoder(
