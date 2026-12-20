@@ -3,28 +3,33 @@
 import json
 import math
 import os
-from pathlib import Path
 import runpy
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from safetensors.torch import load_file, save_file
 import torch
-from torch import nn
 import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
+from torch import nn
 
 from language_native.bridge.text_bridge import LinearBridge
-from language_native.core import geometry, intrinsic_geometry as intrinsic, math_upgrades, objectives, schur_kl
+from language_native.core import geometry, math_upgrades, objectives, schur_kl
+from language_native.core import intrinsic_geometry as intrinsic
 from language_native.core.orthogonal_split import EtaForcingConfig, EtaForcingHead
-from language_native.core.step_objective import PUBLISHED_STEP_CONFIG, compute_step_losses
-from language_native.encoders import chronos3_ts as series, loaders, registry
+from language_native.core.step_objective import (
+    PUBLISHED_STEP_CONFIG,
+    compute_step_losses,
+)
+from language_native.encoders import chronos3_ts as series
+from language_native.encoders import loaders, registry
 from language_native.reverse import flux3_klein as flux
-from language_native.splicing import non_ar, qwen4_hybrid as hybrid
+from language_native.splicing import non_ar
+from language_native.splicing import qwen4_hybrid as hybrid
 from language_native.vlm_sft.metrics import compute_delta_vis_metrics
-
 
 ROOT = Path(__file__).resolve().parents[1]
 LAYERS = (4, 8, 12, 16, 20, 24, 28, 32)

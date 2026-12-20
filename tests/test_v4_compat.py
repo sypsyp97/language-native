@@ -1,0 +1,95 @@
+import argparse
+import importlib
+import json
+import re
+import runpy
+import tomllib
+from pathlib import Path
+
+import pytest
+import torch
+
+from language_native.core import compute_unit_weighted_objective
+
+ROOT = Path(__file__).resolve().parents[1]
+# Captured module exports and argparse option strings from d55dfc2.
+API = json.loads((ROOT / "tests/data/v3_api.json").read_text())
+
+
+def test_runtime_requirements():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert project["requires-python"] == ">=3.11"
+    allowed = {
+        "torch",
+        "transformers",
+        "safetensors",
+        "numpy",
+        "scipy",
+        "pillow",
+        "einops",
+        "open-clip-torch",
+    }
+    for spec in project["dependencies"]:
+        name = re.match(r"[\w.-]+", spec.strip()).group()
+        assert re.sub(r"[-_.]+", "-", name.lower()) in allowed
+
+
+@pytest.mark.parametrize("module,names", API["exports"].items())
+def test_v3_exports(module, names):
+    public = importlib.import_module(module)
+    assert set(names) <= set(public.__all__)
+    assert all(hasattr(public, name) for name in names)
+
+
+@pytest.mark.parametrize("script,flags", API["flags"].items())
+def test_v3_options(script, flags, monkeypatch):
+    class Parsed(Exception):
+        pass
+
+    def capture(parser, *args, **kwargs):
+        assert set(flags) <= parser._option_string_actions.keys()
+        raise Parsed
+
+    main = runpy.run_path(str(ROOT / "scripts" / script))["main"]
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", capture)
+    with pytest.raises(Parsed):
+        main()
+
+
+def test_v3_errors(capsys):
+    judge = runpy.run_path(str(ROOT / "scripts/eval_blind_judge.py"))["main"]
+    with pytest.raises(ValueError) as err:
+        judge(["--out-dir", "."])
+    assert str(err.value) == "specify --inputs PATH... or --compare-a PATH --compare-b PATH"
+    train = runpy.run_path(str(ROOT / "scripts/train_encoder.py"))["main"]
+    with pytest.raises(SystemExit) as exc:
+        train(["--features-safetensors", "x", "--out-ckpt", "y", "--steps", "-1"])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.endswith("error: --steps must be >= 0, got -1\n")
+    x = torch.zeros(2, 3, 8)
+    with pytest.raises(ValueError) as err:
+        compute_unit_weighted_objective(x, x, torch.eye(4), x, x)
+    assert str(err.value) == "q_matrix must have shape (8, 8), got (4, 4)"
+
+
+def test_private_strings():
+    paths = [ROOT / "README.md"]
+    for folder in ("src", "scripts"):
+        paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    forbidden = re.compile(r"/Users/|/home/|slurm|sbatch", re.IGNORECASE)
+    email = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
+    allowed = {
+        address.rstrip(".").casefold()
+        for name in ("LICENSE", "CITATION.bib")
+        for address in email.findall((ROOT / name).read_text())
+    }
+    for path in paths:
+        text = path.read_text()
+        assert not forbidden.search(text), path.relative_to(ROOT)
+        for match in email.findall(text):
+            address = match.rstrip(".").casefold()
+            domain = address.split("@")[1]
+            # Metrics such as PCK@0.10 have a decimal threshold.
+            if re.fullmatch(r"\d+\.\d+", domain) or domain == "users.noreply.github.com":
+                continue
+            assert address in allowed, path.relative_to(ROOT)

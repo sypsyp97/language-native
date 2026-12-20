@@ -1,7 +1,8 @@
-"""Published v3 unit-weighted (1:1:1) per-step training objective for the orthogonal-split head."""
+"""Published unit-weighted (1:1:1 by default) per-step training objective for the orthogonal-split head."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -40,11 +41,13 @@ def compute_step_losses(
     ot_tau_a: float = 0.5,
     ot_tau_b: float = 2.0,
     compute_diagnostics: bool = True,
+    loss_weights: Sequence[float] = (1.0, 1.0, 1.0),
 ) -> dict[str, Tensor]:
     """Compute the unified unit-weighted (1:1:1) Language-Native step objective on ``EtaForcingHead``.
 
     Minimizes ``L = L_align(z_ref, y_tok) + L_geom(h_student, h_teacher) + L_ssl(h_p_sg, h_tea_p)``
     with pure in-batch negatives (``K_neg = 0``) and shared smoothness floor ``delta = 0.05``.
+    ``loss_weights = (w_align, w_geom, w_ssl)`` scales the three terms for ablations.
     """
     if head.config.subspace_mode != "ortho":
         raise ValueError(f"unit_weighted objective requires subspace_mode='ortho', got {head.config.subspace_mode!r}")
@@ -77,6 +80,7 @@ def compute_step_losses(
         tau_a=ot_tau_a,
         tau_b=ot_tau_b,
         compute_diagnostics=compute_diagnostics,
+        loss_weights=loss_weights,
     )
     out = dict(metrics)
     out["loss_total"] = loss_total

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Blind pooled semantic grounding judge using HZDR Blablador OpenAI-compatible HTTP API."""
+"""Blind pooled semantic grounding judge.
+
+Two backends grade the same blinded batches with the same rubric and JSON verdict format:
+``http`` calls the HZDR Blablador OpenAI-compatible HTTP API, and ``devin`` runs the Devin CLI
+headless (``devin --model <model> -p -- <prompt>``) once per batch.
+"""
 
 from __future__ import annotations
 
@@ -32,6 +37,11 @@ DEFAULT_MAX_RPM = 18.0
 DEFAULT_N_BOOT = 10000
 DEFAULT_SEED = 42
 CONTROL_CELLS = ("shuffled", "shuffled_bw", "blind_mean", "no_media")
+DEFAULT_BACKEND = "http"
+VALID_BACKENDS = ("http", "devin")
+DEFAULT_DEVIN_BIN = "devin"
+DEFAULT_DEVIN_MAX_TURNS = 6
+DEFAULT_DEVIN_PERMISSION_MODE = "normal"
 
 _SYSTEM_PROMPT = (
     "You are a strict blind semantic grounding evaluator for vision and audio descriptions. "
@@ -43,6 +53,12 @@ _SYSTEM_PROMPT = (
     "Set refusal=true ONLY when the prediction declines to answer or states the image/audio is missing or unavailable.\n"
     "Return ONLY valid JSON of the form:\n"
     '{"items": [{"idx": 0, "score": 0, "refusal": false, "reason": "short justification"}]}'
+)
+
+# The Devin CLI is an agent: the judge prompt forbids tool use so the reply is the verdict JSON only.
+DEVIN_NO_TOOL_DIRECTIVE = (
+    "IMPORTANT: Do NOT call any tools, do NOT read or write any files, do NOT run shell commands.\n"
+    "Act strictly as a pure JSON evaluator.\n\n"
 )
 
 
@@ -299,12 +315,14 @@ def make_cache_key(
     judge_model: str,
     rubric_ver: str = RUBRIC_VERSION,
     reasoning_effort: str | None = None,
+    backend: str = DEFAULT_BACKEND,
 ) -> str:
     """Compute canonical SHA-256 deduplication key for a single semantic grading query.
 
     Preserves bit-identical legacy 6-tuple keys for DeepSeek default ('low'/None), while
     binding reasoning_effort into the key for non-DeepSeek models or non-default effort
-    to guarantee zero cross-family and cross-effort cache collisions.
+    to guarantee zero cross-family and cross-effort cache collisions. A non-``http`` backend
+    is bound into the key, so ``http`` keys stay unchanged and backends never share an entry.
     """
     fields: list[Any] = [
         str(modality),
@@ -318,6 +336,8 @@ def make_cache_key(
         eff = validate_reasoning_effort(reasoning_effort)
         if (not is_deepseek_model(judge_model)) or eff != "low":
             fields.append(eff)
+    if backend != DEFAULT_BACKEND:
+        fields.append(f"backend={backend}")
     canonical = json.dumps(
         fields,
         ensure_ascii=False,
@@ -463,6 +483,66 @@ def _build_blind_batch_messages(batch: Sequence[dict[str, Any]]) -> list[dict[st
         {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user", "content": f"Grade every item below and return JSON.\n{user_payload}"},
     ]
+
+
+def _build_devin_batch_prompt(batch: Sequence[dict[str, Any]], *, correction: str | None = None) -> str:
+    """Build the blinded Devin prompt: rubric plus batch items, optionally preceded by a format correction."""
+    user_content = _build_blind_batch_messages(batch)[1]["content"]
+    note = ""
+    if correction is not None:
+        note = (
+            f"Your previous reply could not be parsed ({correction}). Reply again with ONLY the JSON "
+            f"object, with exactly one entry for each idx from 0 to {len(batch) - 1}.\n\n"
+        )
+    return f"{DEVIN_NO_TOOL_DIRECTIVE}{_SYSTEM_PROMPT}\n\n{note}{user_content}"
+
+
+def judge_devin_batch(
+    batch: Sequence[dict[str, Any]],
+    *,
+    judge_model: str,
+    devin_runner: Callable[..., subprocess.CompletedProcess],
+    devin_bin: str = DEFAULT_DEVIN_BIN,
+    devin_max_turns: int = DEFAULT_DEVIN_MAX_TURNS,
+    devin_cwd: str | None = None,
+    devin_permission_mode: str = DEFAULT_DEVIN_PERMISSION_MODE,
+    timeout: float = 90.0,
+) -> dict[int, dict[str, Any]]:
+    """Grade one blinded batch with the Devin CLI; a malformed reply triggers a corrective call.
+
+    Makes at most ``devin_max_turns`` calls and raises ``RuntimeError`` when none of them returns a
+    valid verdict. A non-zero CLI exit status raises ``RuntimeError`` at once.
+    """
+    correction: str | None = None
+    for _ in range(devin_max_turns):
+        prompt = _build_devin_batch_prompt(batch, correction=correction)
+        argv = [
+            str(devin_bin),
+            "--model",
+            str(judge_model),
+            "--permission-mode",
+            str(devin_permission_mode),
+            "-p",
+            "--",
+            prompt,
+        ]
+        proc = devin_runner(
+            argv,
+            cwd=devin_cwd or None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            err_text = str(proc.stderr or proc.stdout or "").strip()[:500]
+            raise RuntimeError(f"Devin CLI exited with code {proc.returncode} on model={judge_model}: {err_text}")
+        try:
+            return _parse_batch_response({"choices": [{"message": {"content": proc.stdout or ""}}]}, len(batch))
+        except ValueError as err:
+            correction = str(err)[:300]
+    raise RuntimeError(
+        f"Devin judge returned malformed output in {devin_max_turns} calls on model={judge_model}: {correction}"
+    )
 
 
 def judge_batch_with_retry(
@@ -802,8 +882,24 @@ def run_blind_judge(
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     transport_fn: Callable[[str, dict[str, str], bytes, float], dict[str, Any]] | None = None,
+    backend: str = DEFAULT_BACKEND,
+    devin_bin: str = DEFAULT_DEVIN_BIN,
+    devin_max_turns: int = DEFAULT_DEVIN_MAX_TURNS,
+    devin_cwd: str | None = None,
+    devin_permission_mode: str = DEFAULT_DEVIN_PERMISSION_MODE,
+    devin_runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> dict[str, Any]:
-    """Execute pooled blind grading, caching, bootstrap CIs, and paired McNemar summaries."""
+    """Execute pooled blind grading, caching, bootstrap CIs, and paired McNemar summaries.
+
+    ``backend="devin"`` grades each batch through ``devin_runner`` (default ``subprocess.run``);
+    the HTTP-only settings (API URL and key, fallback model, thinking, rate limit) do not apply.
+    The summary counts batches in ``n_api_calls`` and Devin CLI invocations, corrective calls
+    included, in ``n_devin_calls`` (0 for HTTP).
+    """
+    if backend not in VALID_BACKENDS:
+        raise ValueError(f"invalid backend {backend!r}; expected one of {VALID_BACKENDS}")
+    if isinstance(devin_max_turns, bool) or not isinstance(devin_max_turns, int) or devin_max_turns < 1:
+        raise ValueError(f"devin_max_turns must be int >= 1, got {devin_max_turns!r}")
     if not input_specs:
         raise ValueError("at least one input file is required")
     if batch_size < 1:
@@ -841,6 +937,7 @@ def run_blind_judge(
             judge_model=judge_model,
             rubric_ver=rubric_ver,
             reasoning_effort=reasoning_effort,
+            backend=backend,
         )
         if not rec.pred.strip():
             resolved_local[ck] = {
@@ -858,7 +955,10 @@ def run_blind_judge(
             continue
         if ck in cache:
             cached_model = str(cache[ck].get("judge_model", ""))
-            if (
+            if backend == "devin":
+                if cached_model == judge_model:
+                    continue
+            elif (
                 fallback_explicit
                 or not cached_model
                 or cached_model == "local_empty_guard"
@@ -879,30 +979,52 @@ def run_blind_judge(
     random.Random(seed).shuffle(pooled_queue)
 
     n_api_calls = 0
+    n_devin_calls = 0
     active_model = judge_model
     if pooled_queue:
-        key = resolve_api_key(api_key)
-        limiter = RpmRateLimiter(max_rpm, clock_fn=clock_fn, sleep_fn=sleep_fn)
+        if backend == "devin":
+            base_runner = devin_runner or subprocess.run
+
+            def counting_runner(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+                nonlocal n_devin_calls
+                n_devin_calls += 1
+                return base_runner(*args, **kwargs)
+
+        if backend == "http":
+            key = resolve_api_key(api_key)
+            limiter = RpmRateLimiter(max_rpm, clock_fn=clock_fn, sleep_fn=sleep_fn)
         for start in range(0, len(pooled_queue), batch_size):
             batch = pooled_queue[start : start + batch_size]
-            graded, active_model = judge_batch_with_retry(
-                batch,
-                api_url=api_url,
-                api_key=key,
-                active_model=active_model,
-                fallback_model=fallback_model,
-                enable_thinking=enable_thinking,
-                reasoning_effort=reasoning_effort,
-                rate_limiter=limiter,
-                timeout=timeout,
-                max_retries=max_retries,
-                backoff_base=backoff_base,
-                sleep_fn=sleep_fn,
-                transport_fn=transport_fn,
-                top_level_reasoning_effort=top_level_reasoning_effort,
-                max_tokens=max_tokens,
-                fallback_explicit=fallback_explicit,
-            )
+            if backend == "devin":
+                graded = judge_devin_batch(
+                    batch,
+                    judge_model=judge_model,
+                    devin_runner=counting_runner,
+                    devin_bin=devin_bin,
+                    devin_max_turns=devin_max_turns,
+                    devin_cwd=devin_cwd,
+                    devin_permission_mode=devin_permission_mode,
+                    timeout=timeout,
+                )
+            else:
+                graded, active_model = judge_batch_with_retry(
+                    batch,
+                    api_url=api_url,
+                    api_key=key,
+                    active_model=active_model,
+                    fallback_model=fallback_model,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                    rate_limiter=limiter,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    backoff_base=backoff_base,
+                    sleep_fn=sleep_fn,
+                    transport_fn=transport_fn,
+                    top_level_reasoning_effort=top_level_reasoning_effort,
+                    max_tokens=max_tokens,
+                    fallback_explicit=fallback_explicit,
+                )
             n_api_calls += 1
             new_entries: list[dict[str, Any]] = []
             for local_idx, pending in enumerate(batch):
@@ -934,6 +1056,7 @@ def run_blind_judge(
             judge_model=judge_model,
             rubric_ver=rubric_ver,
             reasoning_effort=reasoning_effort,
+            backend=backend,
         )
         judged = resolved_local[ck] if ck in resolved_local else cache[ck]
         row_out = {
@@ -1067,6 +1190,7 @@ def run_blind_judge(
         judge_model_used = "mixed"
     summary = {
         "rubric_version": rubric_ver,
+        "backend": backend,
         "judge_model": judge_model_used,
         "judge_model_requested": judge_model,
         "judge_model_used": judge_model_used,
@@ -1078,12 +1202,14 @@ def run_blind_judge(
         ),
         "max_tokens": int(max_tokens) if max_tokens is not None else None,
         "batch_size": int(batch_size),
+        "devin_max_turns": int(devin_max_turns),
         "max_rpm": float(max_rpm),
         "n_boot": int(n_boot),
         "seed": int(seed),
         "n_total_records": len(scored_rows),
         "n_unique_api_queries": len(pooled_queue),
         "n_api_calls": int(n_api_calls),
+        "n_devin_calls": int(n_devin_calls),
         "n_local_empty": sum(1 for r in scored_rows if r["judge_model"] == "local_empty_guard"),
         "cells": cells_summary,
         "contrasts": contrasts_summary,
@@ -1101,6 +1227,13 @@ def run_blind_judge(
     return summary
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {value}")
+    return number
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Blind pooled semantic grounding judge over samples JSON files.")
     parser.add_argument("--inputs", nargs="+", default=None, help="One or more samples JSON paths.")
@@ -1112,6 +1245,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tasks", nargs="+", default=None, help="Optional task filter (e.g. coco_caption clotho_caption).")
     parser.add_argument("--cells", nargs="+", default=None, help="Optional cell filter.")
     parser.add_argument("--cache-jsonl", default=None, help="Append-only SHA-256 deduplication cache JSONL path.")
+    parser.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default=DEFAULT_BACKEND,
+        help="Judge transport: Blablador HTTP API (default) or the headless Devin CLI.",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--fallback-model", default=None)
     parser.add_argument("--api-url", default=DEFAULT_API_URL)
@@ -1125,6 +1264,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--max-retries", type=int, default=4)
+    parser.add_argument("--devin-bin", default=DEFAULT_DEVIN_BIN, help="Devin CLI executable (devin backend).")
+    parser.add_argument(
+        "--devin-max-turns",
+        type=_positive_int,
+        default=DEFAULT_DEVIN_MAX_TURNS,
+        help="Maximum Devin CLI calls per batch, including corrective calls after malformed replies.",
+    )
+    parser.add_argument(
+        "--devin-cwd", default=None, help="Working directory of the Devin CLI (default: current directory)."
+    )
+    parser.add_argument("--devin-permission-mode", default=DEFAULT_DEVIN_PERMISSION_MODE)
     return parser
 
 
@@ -1175,6 +1325,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         seed=int(args.seed),
         timeout=float(args.timeout),
         max_retries=int(args.max_retries),
+        backend=str(args.backend),
+        devin_bin=str(args.devin_bin),
+        devin_max_turns=int(args.devin_max_turns),
+        devin_cwd=args.devin_cwd,
+        devin_permission_mode=str(args.devin_permission_mode),
     )
 
 

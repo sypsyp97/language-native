@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Orthogonal-split head training CLI on precomputed features with the v3 unit-weighted (1:1:1) objective."""
+"""Train the orthogonal-split head on precomputed features with the unit-weighted (1:1:1) objective.
+
+This CLI trains the rotation Q and the shared projection of the head. The encoder features are
+precomputed and stay fixed. Only the alignment term L_align has a gradient with respect to these
+parameters: L_geom compares the fixed features with the teacher, and L_ssl detaches Q.
+The G and S weights of --loss-weights A:G:S thus change the reported loss_total, not the update.
+A must be > 0; A == 0 is an argument error. --steps 0 evaluates the objective once and exits.
+
+The paper's loss ablation applies these weights while it fine-tunes the top four encoder blocks.
+There, L_geom and L_ssl also have gradients. This CLI does not fine-tune encoder blocks.
+"""
 
 from __future__ import annotations
 
@@ -19,10 +29,25 @@ from language_native.core.utils import atomic_write_json
 MAX_ALIGN_TOKENS = 256
 
 
+def parse_loss_weights(text: str) -> tuple[float, float, float]:
+    """Parse ``A:G:S`` into three finite non-negative loss weights (align, geom, ssl)."""
+    parts = str(text).split(":")
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError(f"expected three weights A:G:S, got {text!r}")
+    weights: list[float] = []
+    for part in parts:
+        try:
+            val = float(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"expected three numbers A:G:S, got {text!r}") from None
+        if not math.isfinite(val) or val < 0.0:
+            raise argparse.ArgumentTypeError(f"loss weights must be finite and >= 0, got {text!r}")
+        weights.append(val)
+    return weights[0], weights[1], weights[2]
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="Train the orthogonal-split head on precomputed features with the unit-weighted (1:1:1) objective."
-    )
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument(
         "--features-safetensors",
         type=Path,
@@ -38,6 +63,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--delta", type=float, default=float(PUBLISHED_STEP_CONFIG["delta"]))
+    p.add_argument(
+        "--loss-weights",
+        type=parse_loss_weights,
+        default=(1.0, 1.0, 1.0),
+        metavar="A:G:S",
+        help="Weights of L_align, L_geom and L_ssl (default 1:1:1). A must be > 0. Only L_align trains the "
+        "rotation and the shared projection, so G and S do not change the update here.",
+    )
+    p.add_argument(
+        "--shared-frac",
+        type=float,
+        default=float(PUBLISHED_STEP_CONFIG["shared_frac"]),
+        help="Shared-subspace fraction d_s / d in (0, 1]. With 1.0 the private subspace is empty "
+        "and the L_ssl weight must be 0.",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out-ckpt", type=Path, required=True)
     p.add_argument("--summary-json", type=Path, default=None)
@@ -51,6 +91,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--steps must be >= 0, got {args.steps}")
     if args.delta <= 0.0 or not math.isfinite(float(args.delta)):
         parser.error(f"--delta must be finite and > 0, got {args.delta}")
+    shared_frac = float(args.shared_frac)
+    if not (math.isfinite(shared_frac) and 0.0 < shared_frac <= 1.0):
+        parser.error(f"--shared-frac must satisfy 0 < F <= 1, got {args.shared_frac}")
+    loss_weights = tuple(float(w) for w in args.loss_weights)
+    if loss_weights[0] == 0.0:
+        parser.error(
+            "--loss-weights needs A > 0: this CLI trains the rotation and the shared projection, "
+            "and only the alignment term trains these parameters"
+        )
+    if shared_frac == 1.0 and loss_weights[2] != 0.0:
+        parser.error("--shared-frac 1.0 leaves no private subspace; set the L_ssl weight to 0 (e.g. 1:0:0)")
     torch.manual_seed(int(args.seed))
     data = load_file(str(args.features_safetensors), device="cpu")
     x_enc = data["x_enc"].float()
@@ -76,10 +127,18 @@ def main(argv: list[str] | None = None) -> int:
     cfg = PUBLISHED_STEP_CONFIG
     enc_dim = int(x_enc.shape[-1])
     txt_dim = int(y_text.shape[-1])
+    try:
+        shared_dim = resolve_shared_dim(enc_dim, shared_frac=shared_frac)
+    except ValueError as err:
+        parser.error(f"--shared-frac {shared_frac}: {err}")
+    if shared_dim == enc_dim and loss_weights[2] != 0.0:
+        parser.error(
+            f"--shared-frac {shared_frac} gives shared_dim == feature_dim == {enc_dim}; set the L_ssl weight to 0"
+        )
     head = EtaForcingHead(
         EtaForcingConfig(
             feature_dim=enc_dim,
-            shared_dim=resolve_shared_dim(enc_dim, shared_frac=float(cfg["shared_frac"])),
+            shared_dim=shared_dim,
             text_dim=txt_dim,
             eta_target=float(cfg["eta_target"]),
             subspace_mode=cfg["subspace_mode"],
@@ -99,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             ot_iters=int(cfg["ot_iters"]),
             ot_tau_a=float(cfg["ot_tau_a"]),
             ot_tau_b=float(cfg["ot_tau_b"]),
+            loss_weights=loss_weights,
         )
         if not bool(torch.isfinite(losses["loss_total"])):
             raise FloatingPointError(f"non-finite loss_total at step {step}")
@@ -119,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             args.summary_json,
             {
                 **cfg,
+                "shared_frac": shared_frac,
+                "loss_weights": list(loss_weights),
                 "delta": float(args.delta),
                 "steps": n_updates,
                 "final_losses": final_losses,

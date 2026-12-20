@@ -1,4 +1,4 @@
-"""Clean v3 unit-weighted (1:1:1) dual-subspace objective exports."""
+"""Unit-weighted (1:1:1 by default) dual-subspace objective exports."""
 
 from __future__ import annotations
 

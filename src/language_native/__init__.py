@@ -1,4 +1,4 @@
-"""Language-Native v3.0.0 public library."""
+"""Language-Native v4.0.0 public library."""
 
 from language_native.core.geometry import (
     build_mass_invariant_sdpa_mask,
@@ -28,7 +28,7 @@ from language_native.core.schur_kl import (
 )
 from language_native.splicing.base import CedConfig, CedMultimodalLM
 
-__version__ = "3.0.0"
+__version__ = "4.0.0"
 
 __all__ = [
     "CedConfig",

@@ -26,6 +26,7 @@ from language_native.core.orthogonal_split import (
     OrthogonalFrame,
     resolve_shared_dim,
 )
+from language_native.core.residual_mlp import ResidualTokenMLP, param_matched_hidden
 from language_native.core.schur_kl import (
     compute_gaussian_cov_kl_fp64,
     compute_global_softmin_infonce,
@@ -42,6 +43,7 @@ __all__ = [
     "EtaForcingHead",
     "OrthogonalFrame",
     "PUBLISHED_STEP_CONFIG",
+    "ResidualTokenMLP",
     "TangentBasisResult",
     "apply_manifold_transform",
     "build_mass_invariant_sdpa_mask",
@@ -62,6 +64,7 @@ __all__ = [
     "fit_ridge_loocv",
     "metric_self_isotropy",
     "modality_attention_log_bias",
+    "param_matched_hidden",
     "pullback_metric_tensor",
     "resolve_shared_dim",
     "validate_ortho_frame",

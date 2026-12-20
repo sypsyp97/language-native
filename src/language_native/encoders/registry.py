@@ -1,4 +1,4 @@
-"""Verified arXiv:2612.02712v3 encoder, LLM, reverse generator, and benchmark registry."""
+"""Verified arXiv:2612.02712v4 encoder, LLM, reverse generator, and benchmark registry."""
 
 from __future__ import annotations
 
@@ -281,7 +281,7 @@ class GeneratorSpec:
 
 @dataclass(frozen=True)
 class BenchmarkSpec:
-    """Verified public benchmark specification used in arXiv:2612.02712v3."""
+    """Verified public benchmark specification used in arXiv:2612.02712v4."""
 
     key: str
     hf_id: str
@@ -642,7 +642,7 @@ SOTA_LLMS: dict[str, LLMSpec] = {
         recommended_hardware="gpu_48gb",
         gated="none",
         license="apache-2.0",
-        notes="Primary reference hub (Layer 13, 32.5% depth, d_ref=5120).",
+        notes="Primary reference language model (Layer 13, 32.5% depth, d_ref=5120).",
     ),
     "llama3_2_3b_instruct": LLMSpec(
         key="llama3_2_3b_instruct",
@@ -673,7 +673,7 @@ SOTA_LLMS: dict[str, LLMSpec] = {
         recommended_hardware="gpu_10gb",
         gated="manual",
         license="llama3.2",
-        notes="Cross-family zero-Qwen control hub (Layer 9, 32.1% depth, d_ref=3072).",
+        notes="Second reference language model (Layer 9, 32.1% depth, d_ref=3072).",
     ),
     # --- Core 6-LLM Evaluation Panel ---
     "smollm3_3b": LLMSpec(

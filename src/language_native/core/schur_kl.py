@@ -1,8 +1,9 @@
-"""Unit-weighted (1:1:1) dual-subspace objective, fp64 Gaussian covariance KL, and Schur coding rate."""
+"""Unit-weighted (1:1:1 by default) dual-subspace objective, fp64 Gaussian covariance KL, and Schur coding rate."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -22,6 +23,18 @@ __all__ = [
 ]
 
 _MAX_COST_BLOCK_ELEMS = 16_000_000
+
+# Metric keys of the alignment, covariance and Schur terms; a skipped undefined term reports them as NaN.
+_GLOBAL_DIAG_KEYS = (
+    "global_loss_pos",
+    "global_loss_contrast",
+    "global_tau_batch",
+    "global_margin",
+    "global_acc",
+    "global_s_noise",
+)
+_TOK_DIAG_KEYS = ("tok_loss_pos", "tok_loss_contrast", "tok_tau_batch", "tok_margin", "tok_acc", "tok_ot_eps")
+_SCHUR_KEYS = ("R_total", "R_s", "R_p", "R_p_given_s", "mutual_info_hs_hp")
 
 
 def _check_finite_float(
@@ -47,6 +60,22 @@ def _check_finite_float(
             op = "<" if strict_max else "<="
             raise ValueError(f"{name} must be {op} {max_val}, got {value!r}")
     return val
+
+
+def _check_loss_weights(loss_weights: object) -> tuple[float, float, float]:
+    if isinstance(loss_weights, (str, bytes)) or not isinstance(loss_weights, Sequence) or len(loss_weights) != 3:
+        raise ValueError(f"loss_weights must be a sequence of three numbers (align, geom, ssl), got {loss_weights!r}")
+    w_align, w_geom, w_ssl = (
+        _check_finite_float(f"loss_weights[{i}]", w, min_val=0.0) for i, w in enumerate(loss_weights)
+    )
+    return w_align, w_geom, w_ssl
+
+
+def _has_empty_row(mask: Tensor | None) -> bool:
+    """Return True when a well-formed 2D token mask has a row without valid tokens."""
+    if mask is None or mask.ndim != 2:
+        return False
+    return not bool(mask.bool().any(dim=1).all().item())
 
 
 def _prepare_masked_log_polar(
@@ -646,14 +675,22 @@ def compute_unit_weighted_objective(
     tau_a: float = 0.5,
     tau_b: float = 2.0,
     compute_diagnostics: bool = True,
+    loss_weights: Sequence[float] = (1.0, 1.0, 1.0),
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Compute the unified unit-weighted (1:1:1) Language-Native dual-subspace objective.
 
-    Sums three unit-weighted terms with shared smoothness floor ``delta``:
-        L = L_align(z_ref, t_ref) + L_geom(h_student, h_teacher) + L_ssl(h_p_sg, h_tea_p),
-    where ``L_align = 0.5 * (L_global + L_tok)`` uses pure in-batch negatives, ``L_geom`` is
+    Sums three weighted terms with shared smoothness floor ``delta``:
+        L = w_align * L_align(z_ref, t_ref) + w_geom * L_geom(h_student, h_teacher) + w_ssl * L_ssl(h_p_sg, h_tea_p),
+    where ``(w_align, w_geom, w_ssl) = loss_weights`` defaults to the published 1:1:1 weights,
+    ``L_align = 0.5 * (L_global + L_tok)`` uses pure in-batch negatives, ``L_geom`` is
     evaluated on unrotated ``(h_student, h_teacher)`` so ``dL_geom / dQ == 0``, and ``q_matrix``
     is frame-detached inside ``L_ssl`` so ``dL_ssl / dQ == 0``.
+
+    A zero-weight term adds exactly 0 to ``L`` and is reported as a detached metric. A zero-weight
+    term whose inputs leave it undefined is not computed and its metrics are NaN: ``L_align`` when
+    no sample is paired or a paired row has no valid tokens, and ``L_geom`` (with the Schur
+    diagnostics) when ``B * K < 2``. With ``shared_dim == D`` the private subspace H_p is empty:
+    ``w_ssl`` must be 0, ``loss_ssl`` is 0, and the Schur coding-rate diagnostics are omitted.
     """
     if h_student.ndim != 3 or h_teacher.ndim != 3 or h_student.shape != h_teacher.shape:
         raise ValueError(
@@ -662,8 +699,13 @@ def compute_unit_weighted_objective(
     bsz, _, dim = h_student.shape
     if q_matrix.ndim != 2 or tuple(q_matrix.shape) != (dim, dim):
         raise ValueError(f"q_matrix must have shape {(dim, dim)}, got {tuple(q_matrix.shape)}")
+    w_align, w_geom, w_ssl = _check_loss_weights(loss_weights)
     d_s = dim // 2 if shared_dim is None else int(shared_dim)
-    if not (1 <= d_s < dim):
+    if d_s == dim and w_ssl == 0.0:
+        has_private = False
+    elif 1 <= d_s < dim:
+        has_private = True
+    else:
         raise ValueError(f"shared_dim={d_s} must satisfy 1 <= shared_dim < {dim}")
 
     if paired_mask is not None:
@@ -676,33 +718,42 @@ def compute_unit_weighted_objective(
         has_pairs = True
 
     zero = h_student.new_zeros((), dtype=torch.float32)
+    nan = h_student.new_full((), float("nan"), dtype=torch.float32)
+    n_diag = None if compute_diagnostics else 2
     global_diag: dict[str, Tensor] = {}
     tok_diag: dict[str, Tensor] = {}
-    if has_pairs:
-        if pm is not None:
-            z_pair = z_ref[pm]
-            t_pair = t_ref[pm]
-            zm_pair = None if z_mask is None else z_mask[pm]
-            tm_pair = None if t_mask is None else t_mask[pm]
-        else:
-            z_pair = z_ref
-            t_pair = t_ref
-            zm_pair = z_mask
-            tm_pair = t_mask
-        loss_global, global_diag = compute_global_softmin_infonce(
-            z_pair, t_pair, z_mask=zm_pair, t_mask=tm_pair, compute_diagnostics=compute_diagnostics
-        )
-        loss_tok, tok_diag = compute_token_unbalanced_sinkhorn_infonce(
-            z_pair,
-            t_pair,
-            z_mask=zm_pair,
-            t_mask=tm_pair,
-            n_iters=n_iters,
-            tau_a=tau_a,
-            tau_b=tau_b,
-            compute_diagnostics=compute_diagnostics,
-        )
-        loss_align = 0.5 * (loss_global + loss_tok)
+    if not has_pairs:
+        z_pair = t_pair = zm_pair = tm_pair = None
+    elif pm is not None:
+        z_pair = z_ref[pm]
+        t_pair = t_ref[pm]
+        zm_pair = None if z_mask is None else z_mask[pm]
+        tm_pair = None if t_mask is None else t_mask[pm]
+    else:
+        z_pair = z_ref
+        t_pair = t_ref
+        zm_pair = z_mask
+        tm_pair = t_mask
+    if w_align == 0.0 and (not has_pairs or _has_empty_row(zm_pair) or _has_empty_row(tm_pair)):
+        loss_global = loss_tok = loss_align = nan
+        global_diag = dict.fromkeys(_GLOBAL_DIAG_KEYS[:n_diag], nan)
+        tok_diag = dict.fromkeys(_TOK_DIAG_KEYS[:n_diag], nan)
+    elif has_pairs:
+        with torch.set_grad_enabled(torch.is_grad_enabled() and w_align != 0.0):
+            loss_global, global_diag = compute_global_softmin_infonce(
+                z_pair, t_pair, z_mask=zm_pair, t_mask=tm_pair, compute_diagnostics=compute_diagnostics
+            )
+            loss_tok, tok_diag = compute_token_unbalanced_sinkhorn_infonce(
+                z_pair,
+                t_pair,
+                z_mask=zm_pair,
+                t_mask=tm_pair,
+                n_iters=n_iters,
+                tau_a=tau_a,
+                tau_b=tau_b,
+                compute_diagnostics=compute_diagnostics,
+            )
+            loss_align = 0.5 * (loss_global + loss_tok)
     else:
         loss_global = zero
         loss_tok = zero
@@ -711,16 +762,35 @@ def compute_unit_weighted_objective(
     # Frame-detached private basis ensures dL_ssl / dQ == 0.
     q_det = q_matrix.detach().to(device=h_student.device, dtype=torch.float32)
     v_priv = q_det[:, d_s:]
-    with torch.autocast(device_type=h_student.device.type, enabled=False):
-        h_p_sg = h_student.float() @ v_priv
-        h_tea_p = h_teacher.detach().float() @ v_priv
-        loss_ssl = compute_private_profile_nll(h_p_sg, h_tea_p, delta=delta)
+    if has_private:
+        with (
+            torch.set_grad_enabled(torch.is_grad_enabled() and w_ssl != 0.0),
+            torch.autocast(device_type=h_student.device.type, enabled=False),
+        ):
+            h_p_sg = h_student.float() @ v_priv
+            h_tea_p = h_teacher.detach().float() @ v_priv
+            loss_ssl = compute_private_profile_nll(h_p_sg, h_tea_p, delta=delta)
+    else:
+        loss_ssl = zero
 
     # Unrotated encoder-frame covariance KL ensures dL_geom / dQ == 0.
-    loss_geom_fp64, kl_diag = compute_gaussian_cov_kl_fp64(h_student, h_teacher, delta=delta)
-    loss_geom = loss_geom_fp64.float()
+    cov_undefined = int(h_student.shape[0]) * int(h_student.shape[1]) < 2
+    if w_geom == 0.0 and cov_undefined:
+        loss_geom = nan
+        kl_diag = {"kl_cov_scale": nan}
+    else:
+        with torch.set_grad_enabled(torch.is_grad_enabled() and w_geom != 0.0):
+            loss_geom_fp64, kl_diag = compute_gaussian_cov_kl_fp64(h_student, h_teacher, delta=delta)
+        loss_geom = loss_geom_fp64.float()
 
-    loss_total = loss_align.float() + loss_geom + loss_ssl.float()
+    # Zero-weight terms are left out of the sum, so they add exactly 0 (also when non-finite).
+    loss_total = zero
+    weighted = [(w_align, loss_align.float()), (w_geom, loss_geom), (w_ssl, loss_ssl.float())]
+    active = [term if w == 1.0 else w * term for w, term in weighted if w != 0.0]
+    if active:
+        loss_total = active[0]
+        for term in active[1:]:
+            loss_total = loss_total + term
 
     metrics: dict[str, Tensor] = {
         "loss_total": loss_total.detach(),
@@ -734,7 +804,9 @@ def compute_unit_weighted_objective(
     metrics.update(global_diag)
     metrics.update(tok_diag)
 
-    if compute_diagnostics:
+    if compute_diagnostics and has_private and cov_undefined:
+        metrics.update(dict.fromkeys(_SCHUR_KEYS, nan))
+    elif compute_diagnostics and has_private:
         with torch.no_grad():
             h_s_diag = h_student.detach().float() @ q_det[:, :d_s]
             h_p_diag = h_student.detach().float() @ v_priv

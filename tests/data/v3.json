@@ -1,0 +1,28 @@
+{
+  "final_losses": {
+    "loss_align": 2.213653087615967,
+    "loss_geom": 0.4199424088001251,
+    "loss_global": 2.287619113922119,
+    "loss_ssl": 1.9606757164001465,
+    "loss_tok": 2.1396872997283936,
+    "loss_total": 4.594271183013916
+  },
+  "http": {
+    "model": "glm-5-3-flash-low",
+    "temperature": 0.0,
+    "chat_template_kwargs": {
+      "enable_thinking": true,
+      "reasoning_effort": "low"
+    },
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a strict blind semantic grounding evaluator for vision and audio descriptions. Each item contains a modality, task name, human reference description(s), and an anonymized model prediction. Grade strictly on semantic accuracy against the references:\n- score 2: accurate semantic match to key objects, actions, sounds, or counts in the references without major hallucination.\n- score 1: partially grounded (captures a real core element or gist, but misses key details or adds minor unverified claims).\n- score 0: unrelated, largely hallucinated, generic filler that ignores the media, refusal, or empty.\nSet refusal=true ONLY when the prediction declines to answer or states the image/audio is missing or unavailable.\nReturn ONLY valid JSON of the form:\n{\"items\": [{\"idx\": 0, \"score\": 0, \"refusal\": false, \"reason\": \"short justification\"}]}"
+      },
+      {
+        "role": "user",
+        "content": "Grade every item below and return JSON.\n{\n  \"items\": [\n    {\n      \"idx\": 0,\n      \"modality\": \"vision\",\n      \"task\": \"coco_caption\",\n      \"references\": [\n        \"cat\"\n      ],\n      \"prediction\": \"a cat\"\n    }\n  ]\n}"
+      }
+    ]
+  }
+}
