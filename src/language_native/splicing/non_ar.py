@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 __all__ = [
     "FLUNG_DEFAULT_BLOCK_SIZE",
+    "FLUNG_DEFAULT_SPLIT_LAYER",
     "LLADA_DEFAULT_MASK_ID",
     "LLADA_DEFAULT_SPLIT_LAYER",
     "build_flung_splice_masks",
@@ -23,6 +24,7 @@ __all__ = [
 ]
 
 FLUNG_DEFAULT_BLOCK_SIZE: int = 128
+FLUNG_DEFAULT_SPLIT_LAYER: int = 14
 LLADA_DEFAULT_MASK_ID: int = 126336
 LLADA_DEFAULT_SPLIT_LAYER: int = 6
 

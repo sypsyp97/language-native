@@ -178,9 +178,10 @@ def check_recipe(summary, weights, frac):
     assert summary["shared_frac"] == frac
 
 
-@pytest.mark.parametrize("flags", [(), ("--loss-weights", "1:1:1", "--shared-frac", "0.5")])
+@pytest.mark.parametrize("flags", [(), ("--optimizer", "adamw"), ("--loss-weights", "1:1:1", "--shared-frac", "0.5")])
 def test_train_default_equals_explicit_recipe(train, flags, inputs):
     state, summary = train(*flags)
+    assert summary["optimizer"] == "adamw"
     expected = {k: v for k, v in FROZEN.items() if not k.startswith("metric.")}
     torch.testing.assert_close(state, expected, rtol=0, atol=0)
     assert summary["final_losses"] == json.loads((DATA / "v3.json").read_text())["final_losses"]
@@ -215,7 +216,7 @@ def check_update(inputs, state, summary, a, g, s, frac):
         torch.manual_seed(42)
         head = EtaForcingHead(
             EtaForcingConfig(
-                feature_dim=8, shared_dim=int(8 * frac), text_dim=5, eta_target=0.5, subspace_mode="ortho"
+                feature_dim=8, shared_dim=int(8 * frac), text_dim=5, subspace_mode="ortho"
             )
         )
     opt = torch.optim.AdamW(head.parameters(), lr=1e-3, weight_decay=0.01)
@@ -264,3 +265,11 @@ def test_training_argparse_errors(train, flags, capsys):
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "error:" in err and "unrecognized arguments" not in err
+
+
+def test_normuon_training_step(train):
+    state, summary = train("--optimizer", "normuon")
+    assert summary["optimizer"] == "normuon"
+    assert summary["final_losses"] == json.loads((DATA / "v3.json").read_text())["final_losses"]
+    assert torch.isfinite(state["shared_proj.weight"]).all()
+    assert not torch.equal(state["shared_proj.weight"], FROZEN["shared_proj.weight"])

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -42,9 +42,8 @@ _VALID_LAYER_KINDS: frozenset[str] = frozenset({"qsa", "gdn"})
 _SENTINEL: str = "<<LN_QWEN4_SPLICE>>"
 
 _DEFAULT_MODALITY_QUESTIONS: dict[str, str] = {
-    "image": "Describe this image in one concise sentence.",
-    "video": "Describe the action in this video in one concise sentence.",
-    "audio": "Describe the audio in one concise sentence.",
+    "image": "Describe this image concisely.",
+    "video": "Describe this video concisely.",
 }
 
 
@@ -91,7 +90,9 @@ class MultiStreamBWProjector(nn.Module):
         if int(x.shape[-1]) != self.d_in:
             raise ValueError(f"Input dim {int(x.shape[-1])} != expected d_in={self.d_in}")
         x_f = x.to(device=self.weights.device, dtype=torch.float32)
-        out = torch.einsum("bki,sio->bkso", x_f, self.weights) + self.biases.view(1, 1, self.hc_count, self.d_out)
+        out = torch.einsum("bki,sio->bkso", x_f, self.weights.float()) + self.biases.float().view(
+            1, 1, self.hc_count, self.d_out
+        )
         if flatten:
             return out.reshape(int(x.shape[0]), int(x.shape[1]), self.hc_count * self.d_out)
         return out
@@ -323,7 +324,7 @@ def find_qwen4_audio_plugin_pos(
     has_video: bool,
     vision_end_token_id: int = QWEN4_VISION_END_TOKEN_ID,
 ) -> int:
-    """Locate the exact insertion index for Track B zero-pair audio-plugin tokens (at L15 QSA)."""
+    """Locate the exact insertion index for zero-pair audio-plugin tokens (at L15 QSA)."""
     ids = [int(x) for x in (input_ids_1d.tolist() if isinstance(input_ids_1d, Tensor) else input_ids_1d)]
     if not ids:
         raise ValueError("input_ids_1d must be non-empty")
@@ -350,9 +351,14 @@ def build_qwen4_audio_plugin_inputs(
     has_video: bool,
     mm_token_type_ids: Tensor | None = None,
     audio_delimiter: str = DEFAULT_AUDIO_PLUGIN_DELIMITER,
+    audio_suffix: str = "",
     vision_end_token_id: int = QWEN4_VISION_END_TOKEN_ID,
 ) -> tuple[dict[str, Tensor], int]:
-    """Insert explicit audio-plugin delimiter tokens alongside native vision/video inputs."""
+    """Insert explicit audio-plugin delimiter tokens alongside native vision/video inputs.
+
+    Places ``audio_delimiter`` immediately before the audio splice index and optional
+    ``audio_suffix`` (default ``""``) immediately after it.
+    """
     if input_ids.ndim != 2 or int(input_ids.shape[0]) != 1:
         raise ValueError(f"Expected input_ids shape (1, S), got {tuple(input_ids.shape)}")
     if attention_mask.shape != input_ids.shape:
@@ -362,23 +368,26 @@ def build_qwen4_audio_plugin_inputs(
         input_ids[0], tokenizer, has_video=has_video, vision_end_token_id=vision_end_token_id
     )
     eff_delim = str(audio_delimiter) if has_video else str(audio_delimiter).lstrip("\n")
+    eff_suffix = str(audio_suffix)
     out: dict[str, Tensor] = {"input_ids": input_ids, "attention_mask": attention_mask}
     if mm_token_type_ids is not None:
         out["mm_token_type_ids"] = mm_token_type_ids
 
-    if not eff_delim:
+    delim_ids = _encode_segment(tokenizer, eff_delim, allow_special=False) if eff_delim else []
+    if eff_delim and not delim_ids:
+        raise ValueError(f"Non-empty audio_delimiter {eff_delim!r} encoded to zero tokens")
+    suffix_ids = _encode_segment(tokenizer, eff_suffix, allow_special=False) if eff_suffix else []
+
+    inserted = delim_ids + suffix_ids
+    if not inserted:
         return out, ins
 
-    delim_ids = _encode_segment(tokenizer, eff_delim, allow_special=False)
-    if not delim_ids:
-        raise ValueError(f"Non-empty audio_delimiter {eff_delim!r} encoded to zero tokens")
-
-    d_t = torch.tensor([delim_ids], dtype=input_ids.dtype, device=input_ids.device)
-    out["input_ids"] = torch.cat((input_ids[:, :ins], d_t, input_ids[:, ins:]), dim=1)
-    ones = torch.ones((1, len(delim_ids)), dtype=attention_mask.dtype, device=attention_mask.device)
+    ins_t = torch.tensor([inserted], dtype=input_ids.dtype, device=input_ids.device)
+    out["input_ids"] = torch.cat((input_ids[:, :ins], ins_t, input_ids[:, ins:]), dim=1)
+    ones = torch.ones((1, len(inserted)), dtype=attention_mask.dtype, device=attention_mask.device)
     out["attention_mask"] = torch.cat((attention_mask[:, :ins], ones, attention_mask[:, ins:]), dim=1)
     if mm_token_type_ids is not None:
-        zeros = torch.zeros((1, len(delim_ids)), dtype=mm_token_type_ids.dtype, device=mm_token_type_ids.device)
+        zeros = torch.zeros((1, len(inserted)), dtype=mm_token_type_ids.dtype, device=mm_token_type_ids.device)
         out["mm_token_type_ids"] = torch.cat((mm_token_type_ids[:, :ins], zeros, mm_token_type_ids[:, ins:]), dim=1)
     return out, ins + len(delim_ids)
 

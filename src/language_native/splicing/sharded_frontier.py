@@ -1,29 +1,17 @@
-"""Multi-GPU layer-sharded CED inference wrapper for 32B-123B+ frontier LLMs.
+"""Multi-GPU layer-sharded mid-layer splicing wrapper for dense frontier CausalLMs.
 
 Wraps Hugging Face CausalLMs loaded with ``device_map="auto"`` across single large-VRAM GPUs
-(e.g. 1x96GB RTX PRO 6000) or multi-GPU nodes (e.g. 4xH100) for zero-gradient, zero-pair
-multimodal plug-in inference under ``@torch.inference_mode()``.
+or multi-GPU nodes for zero-gradient, zero-pair multimodal plug-in inference under
+``@torch.inference_mode()``.
 
 Architecture compatibility notes:
 - Directly supported: standard full-attention GQA/MHA decoder stacks with full-dimension RoPE
-  (``Qwen3-32B``, ``Llama-3.3-70B`` BF16/FP8, ``Mistral-Large-123B`` with ``sliding_window=None``,
-  ``DeepSeek-R1-Distill-Llama-70B``, ``Llama-3.2-3B``, ``Qwen3-4B``).
+  (``Qwen3-8B``, ``Qwen3-14B``, ``Qwen3-32B``, ``Llama-3.2-3B-Instruct``, ``Llama-3.3-70B-Instruct-FP8``).
 - Explicitly guarded (raises ``NotImplementedError`` via ``inspect_sharded_compatibility``):
-  1. **Qwen3.5 / Qwen3-Next hybrid linear-attention backbones** (e.g. ``Qwen3.5-4B/9B/27B``,
-     requiring ``transformers >= 5.20``):
-     Checkpoints load as ``Qwen3_5ForConditionalGeneration`` with nested ``config.text_config``
-     and decoder blocks under ``model.language_model.layers``. Three of every four layers use
-     ``GatedDeltaNet`` (``block_type == "linear_attention"``, ``layer.linear_attn`` with fixed-size
-     ``conv_state`` + ``recurrent_state`` rather than a KV cache), while every fourth layer uses
-     ``Qwen3_5Attention`` with 2x output-gated ``q_proj`` (``attn_out * sigmoid(gate)``), partial
-     RoPE (``partial_rotary_factor = 0.25``), and 3D interleaved MRoPE (``mrope_section``).
-     Consequently, ``b2_kv`` global-KV injection is architecturally inapplicable to linear-attention
-     layers, and ``layer0`` / ``b1_mid`` require native HF ``HybridCache`` layer execution rather
-     than standard SDPA subcomponent decomposition.
-  2. **Llama-4 / Gemma-3 conditional-generation & iRoPE/MoE backbones** (e.g. ``Llama-4-Scout-109B``):
-     Nest ``config.text_config`` under ``*ForConditionalGeneration`` and use interleaved NoPE layers
-     (``no_rope_layers``), temperature-tuned attention, L2 QK-norm, and ``feed_forward`` MoE blocks,
-     which are explicitly rejected rather than silently producing mismatched logits.
+  1. **Hybrid linear-attention backbones** (e.g., ``Qwen3.5-27B`` / ``Qwen4-35B-A3B``):
+     Use ``splicing.gated_deltanet`` or ``splicing.qwen4_hybrid`` with native HF ``HybridCache``.
+  2. **Interleaved SWA / NoPE / Mamba-2 backbones** (e.g., ``Olmo-3-7B``, ``SmolLM3-3B``, ``Nemotron-3``):
+     Use ``splicing.transformers_hf`` or ``splicing.mamba2_hybrid``.
   3. **Meta/offloaded Accelerate hooks** (``AlignDevicesHook(offload=True)``):
      Subcomponent calls require materialized weights on their assigned device (GPU or CPU).
 """
@@ -142,7 +130,7 @@ def _extract_mrope_section(cfg: object) -> object:
 def inspect_sharded_compatibility(
     base_lm: nn.Module,
     *,
-    mode: Literal["layer0", "b1_mid", "b2_kv"] = "b1_mid",
+    mode: Literal["layer0", "b1_mid"] = "b1_mid",
     split_layer: int | None = None,
 ) -> ShardedCompatibilityReport:
     """Inspect whether base_lm is compatible with ShardedCedMultimodalLM subcomponent execution."""
@@ -179,7 +167,7 @@ def inspect_sharded_compatibility(
         ) if isinstance(layer_types_nested, Sequence) and not isinstance(layer_types_nested, (str, bytes)) else ()
         has_hybrid_nested = bool(linear_nested) or (model_type in _HYBRID_MODEL_TYPES) or (eff_model_type in _HYBRID_MODEL_TYPES)
         hint = (
-            " (found nested .language_model / config.text_config; e.g. Qwen3.5 / Gemma-3 / Llama-4 "
+            " (found nested .language_model / config.text_config; e.g. Qwen3.5 / Qwen4 "
             "ConditionalGeneration wrapper)"
             if (nested_lm is not None or text_cfg is not None)
             else ""
@@ -188,7 +176,7 @@ def inspect_sharded_compatibility(
         if has_hybrid_nested:
             nested_reasons.append(
                 f"hybrid linear-attention backbone ({model_type}/{eff_model_type}) requires native "
-                "HF HybridCache execution and cannot use b2_kv or standard SDPA layer decomposition"
+                "HF HybridCache execution rather than standard SDPA layer decomposition"
             )
         return ShardedCompatibilityReport(
             compatible=False,
@@ -236,19 +224,12 @@ def inspect_sharded_compatibility(
 
     has_hybrid = bool(linear_layers) or (model_type in _HYBRID_MODEL_TYPES) or (eff_model_type in _HYBRID_MODEL_TYPES)
     if has_hybrid:
-        if mode == "b2_kv":
-            reasons.append(
-                f"hybrid linear-attention backbone ({model_type}, linear_attn_layers={linear_layers[:8]}"
-                f"{'...' if len(linear_layers) > 8 else ''}) uses recurrent states without KV caches; "
-                "b2_kv global-KV injection is unsupported"
-            )
-        else:
-            reasons.append(
-                f"hybrid linear-attention backbone ({model_type}, linear_attn_layers={linear_layers[:8]}"
-                f"{'...' if len(linear_layers) > 8 else ''}) contains non-self-attention layers "
-                "(e.g. GatedDeltaNet) incompatible with standard SDPA decoder decomposition; "
-                "use native HF HybridCache execution or a pure full-attention LLM"
-            )
+        reasons.append(
+            f"hybrid linear-attention backbone ({model_type}, linear_attn_layers={linear_layers[:8]}"
+            f"{'...' if len(linear_layers) > 8 else ''}) contains non-self-attention layers "
+            "(e.g. GatedDeltaNet) incompatible with standard SDPA decoder decomposition; "
+            "use native HF HybridCache execution or a pure full-attention LLM"
+        )
 
     prf = _extract_partial_rotary_factor(eff_cfg)
     if abs(prf - 1.0) > 1e-6:
@@ -333,9 +314,8 @@ def ced_config_from_lm(
     base_lm: nn.Module,
     *,
     modality_dim: int,
-    mode: Literal["layer0", "b1_mid", "b2_kv"] = "b1_mid",
+    mode: Literal["layer0", "b1_mid"] = "b1_mid",
     split_layer: int | None = None,
-    kv_bottleneck_dim: int = 512,
     projector_hidden_dim: int | None = None,
 ) -> CedConfig:
     """Build a matching CedConfig directly from a loaded CausalLM config."""
@@ -355,7 +335,6 @@ def ced_config_from_lm(
         num_attention_heads=num_heads,
         num_key_value_heads=num_kv_heads,
         head_dim=head_dim,
-        kv_bottleneck_dim=kv_bottleneck_dim,
         projector_hidden_dim=projector_hidden_dim,
     )
 
@@ -580,7 +559,7 @@ class ShardedCedMultimodalLM(CedMultimodalLM):
         rotary_emb = self.base_lm.model.rotary_emb
         new_caches: list[tuple[Tensor, Tensor, Tensor]] = []
 
-        # 1. Incremental cached decode path (identical across layer0, b1_mid, b2_kv).
+        # 1. Incremental cached decode path (identical across layer0 and b1_mid).
         if past_key_values is not None:
             if len(past_key_values) != len(layers):
                 raise ValueError(f"expected {len(layers)} cached layers, got {len(past_key_values)}")
@@ -642,7 +621,7 @@ class ShardedCedMultimodalLM(CedMultimodalLM):
                     new_caches.append(kv)
             return self._finalize(hidden, labels, new_caches, use_cache)
 
-        # 2. Prefill paths (pure-text OR multimodal layer0 / b1_mid / b2_kv).
+        # 2. Prefill paths (pure-text OR multimodal layer0 / b1_mid).
         has_padding = attention_mask is not None and not bool(attention_mask.bool().all())
         text_valid_base = None if not has_padding else self._move_tensor(attention_mask.bool(), embed_dev)
         hidden = self.base_lm.model.embed_tokens(self._move_tensor(input_ids, embed_dev))
@@ -755,134 +734,63 @@ class ShardedCedMultimodalLM(CedMultimodalLM):
         text_valid_cache: dict[torch.device, Tensor] = {} if text_valid_base is None else {embed_dev: text_valid_base}
         full_valid_cache: dict[torch.device, Tensor] = {} if full_valid_base is None else {embed_dev: full_valid_base}
 
-        mode = self.config.mode
         split = self.config.split_layer
         proj_dev = self.projector_device()
 
-        if mode in ("layer0", "b1_mid"):
-            mod_cat = torch.cat([self._move_tensor(s, proj_dev) for s in raw_slots], dim=1)
-            proj_cat = self.projector(mod_cat).to(dtype=hidden.dtype)
-            proj_slots = list(torch.split(proj_cat, slot_lens, dim=1))
-            cos_full_ref, sin_full_ref = rotary_emb(h_rot_ref, full_pos)
-            upper_mask_ref = (
-                _build_sdpa_mask(full_pos, full_pos, full_valid_rot, dtype=hidden.dtype) if has_padding else None
-            )
-            full_rot_cache: dict[torch.device, tuple[Tensor, Tensor]] = {rotary_dev: (cos_full_ref, sin_full_ref)}
-            upper_mask_cache: dict[torch.device, Tensor] = (
-                {} if upper_mask_ref is None else {rotary_dev: upper_mask_ref}
-            )
-
-            for idx, layer in enumerate(layers):
-                layer_dev = self.layer_device(idx)
-                hidden = self._move_tensor(hidden, layer_dev)
-                if idx == split:
-                    mod_devs = [self._move_tensor(s, layer_dev) for s in proj_slots]
-                    hidden = self._splice_sequence_slots(hidden, mod_devs, resolved_positions)
-                if idx < split:
-                    cos_q, sin_q = _cache_pair_per_dev(lower_rot_cache, (cos_lower_ref, sin_lower_ref), layer_dev)
-                    sdpa_mask = (
-                        None
-                        if lower_mask_ref is None
-                        else _cache_per_dev(lower_mask_cache, lower_mask_ref, layer_dev)
-                    )
-                    key_valid = (
-                        None
-                        if text_valid_base is None
-                        else _cache_per_dev(text_valid_cache, text_valid_base, layer_dev)
-                    )
-                else:
-                    cos_q, sin_q = _cache_pair_per_dev(full_rot_cache, (cos_full_ref, sin_full_ref), layer_dev)
-                    sdpa_mask = (
-                        None
-                        if upper_mask_ref is None
-                        else _cache_per_dev(upper_mask_cache, upper_mask_ref, layer_dev)
-                    )
-                    key_valid = (
-                        None
-                        if full_valid_base is None
-                        else _cache_per_dev(full_valid_cache, full_valid_base, layer_dev)
-                    )
-                hidden, kv = self._run_decoder_layer(
-                    layer,
-                    hidden,
-                    cos_q=cos_q,
-                    sin_q=sin_q,
-                    sdpa_mask=sdpa_mask,
-                    is_causal=True,
-                    key_valid=key_valid,
-                    use_cache=use_cache,
-                )
-                if use_cache and kv is not None:
-                    new_caches.append(kv)
-
-            text_hidden = self._strip_sequence_slots(hidden, resolved_positions, slot_lens, t_len)
-            return self._finalize(text_hidden, labels, new_caches, use_cache)
-
-        # mode == "b2_kv": project (K, V) pairs once and dispatch each pair to its target layer device.
-        if len(raw_slots) != 1:
-            raise NotImplementedError("multi-slot insert_positions is only supported for layer0 and b1_mid modes")
-        insert_pos = resolved_positions[0]
-        raw_kv_pairs = self.projector(self._move_tensor(raw_slots[0], proj_dev))
-        kv_pairs = [(k.to(dtype=hidden.dtype), v.to(dtype=hidden.dtype)) for k, v in raw_kv_pairs]
-        modal_pos = full_pos[:, insert_pos : insert_pos + m_len]
-        text_pos_shifted = torch.cat((full_pos[:, :insert_pos], full_pos[:, insert_pos + m_len :]), dim=1)
-        cos_shifted_ref, sin_shifted_ref = rotary_emb(h_rot_ref, text_pos_shifted)
-        cos_modal_ref, sin_modal_ref = rotary_emb(h_rot_ref, modal_pos)
-        upper_b2_mask_ref = _build_sdpa_mask(text_pos_shifted, full_pos, full_valid_rot, dtype=hidden.dtype)
-
-        shifted_rot_cache: dict[torch.device, tuple[Tensor, Tensor]] = {rotary_dev: (cos_shifted_ref, sin_shifted_ref)}
-        modal_rot_cache: dict[torch.device, tuple[Tensor, Tensor]] = {rotary_dev: (cos_modal_ref, sin_modal_ref)}
-        upper_b2_mask_cache: dict[torch.device, Tensor] = {rotary_dev: upper_b2_mask_ref}
+        mod_cat = torch.cat([self._move_tensor(s, proj_dev) for s in raw_slots], dim=1)
+        proj_cat = self.projector(mod_cat).to(dtype=hidden.dtype)
+        proj_slots = list(torch.split(proj_cat, slot_lens, dim=1))
+        cos_full_ref, sin_full_ref = rotary_emb(h_rot_ref, full_pos)
+        upper_mask_ref = (
+            _build_sdpa_mask(full_pos, full_pos, full_valid_rot, dtype=hidden.dtype) if has_padding else None
+        )
+        full_rot_cache: dict[torch.device, tuple[Tensor, Tensor]] = {rotary_dev: (cos_full_ref, sin_full_ref)}
+        upper_mask_cache: dict[torch.device, Tensor] = (
+            {} if upper_mask_ref is None else {rotary_dev: upper_mask_ref}
+        )
 
         for idx, layer in enumerate(layers):
             layer_dev = self.layer_device(idx)
             hidden = self._move_tensor(hidden, layer_dev)
+            if idx == split:
+                mod_devs = [self._move_tensor(s, layer_dev) for s in proj_slots]
+                hidden = self._splice_sequence_slots(hidden, mod_devs, resolved_positions)
             if idx < split:
                 cos_q, sin_q = _cache_pair_per_dev(lower_rot_cache, (cos_lower_ref, sin_lower_ref), layer_dev)
                 sdpa_mask = (
-                    None if lower_mask_ref is None else _cache_per_dev(lower_mask_cache, lower_mask_ref, layer_dev)
+                    None
+                    if lower_mask_ref is None
+                    else _cache_per_dev(lower_mask_cache, lower_mask_ref, layer_dev)
                 )
                 key_valid = (
                     None
                     if text_valid_base is None
                     else _cache_per_dev(text_valid_cache, text_valid_base, layer_dev)
                 )
-                hidden, kv = self._run_decoder_layer(
-                    layer,
-                    hidden,
-                    cos_q=cos_q,
-                    sin_q=sin_q,
-                    sdpa_mask=sdpa_mask,
-                    is_causal=True,
-                    key_valid=key_valid,
-                    use_cache=use_cache,
-                )
             else:
-                cos_q, sin_q = _cache_pair_per_dev(shifted_rot_cache, (cos_shifted_ref, sin_shifted_ref), layer_dev)
-                cos_m, sin_m = _cache_pair_per_dev(modal_rot_cache, (cos_modal_ref, sin_modal_ref), layer_dev)
-                sdpa_mask = _cache_per_dev(upper_b2_mask_cache, upper_b2_mask_ref, layer_dev)
+                cos_q, sin_q = _cache_pair_per_dev(full_rot_cache, (cos_full_ref, sin_full_ref), layer_dev)
+                sdpa_mask = (
+                    None
+                    if upper_mask_ref is None
+                    else _cache_per_dev(upper_mask_cache, upper_mask_ref, layer_dev)
+                )
                 key_valid = (
                     None
                     if full_valid_base is None
                     else _cache_per_dev(full_valid_cache, full_valid_base, layer_dev)
                 )
-                mk_raw, mv_raw = kv_pairs[idx - split]
-                modal_kv = (self._move_tensor(mk_raw, layer_dev), self._move_tensor(mv_raw, layer_dev))
-                hidden, kv = self._run_decoder_layer(
-                    layer,
-                    hidden,
-                    cos_q=cos_q,
-                    sin_q=sin_q,
-                    sdpa_mask=sdpa_mask,
-                    is_causal=False,
-                    key_valid=key_valid,
-                    modal_kv=modal_kv,
-                    cos_m=cos_m,
-                    sin_m=sin_m,
-                    insert_pos=insert_pos,
-                    use_cache=use_cache,
-                )
+            hidden, kv = self._run_decoder_layer(
+                layer,
+                hidden,
+                cos_q=cos_q,
+                sin_q=sin_q,
+                sdpa_mask=sdpa_mask,
+                is_causal=True,
+                key_valid=key_valid,
+                use_cache=use_cache,
+            )
             if use_cache and kv is not None:
                 new_caches.append(kv)
 
-        return self._finalize(hidden, labels, new_caches, use_cache)
+        text_hidden = self._strip_sequence_slots(hidden, resolved_positions, slot_lens, t_len)
+        return self._finalize(text_hidden, labels, new_caches, use_cache)

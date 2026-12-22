@@ -1,6 +1,6 @@
-"""Unified split encoder adapters for 2025-2026 SOTA multi-modal backbones.
+"""Unified split encoder adapters for arXiv:2612.02712v4 multimodal backbones.
 
-Every adapter follows the exact v2 / v2 split-encoder contract:
+Every adapter follows the split-encoder contract:
 - Frozen stem + frozen lower transformer blocks execute once under ``torch.no_grad()``.
 - Top-k blocks and final norm branch into a frozen teacher copy and a trainable student copy.
 - ``forward_student_and_teacher(x, **kwargs)`` returns ``(h_student, h_teacher)`` of shape ``(B, M, D)``.
@@ -10,17 +10,15 @@ Every adapter follows the exact v2 / v2 split-encoder contract:
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import filecmp
 import importlib
-import importlib.util
 import inspect
 import math
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -29,30 +27,21 @@ from torch import Tensor, nn
 from language_native.encoders.registry import EncoderSpec, Modality, SOTA_ENCODERS, get_encoder
 
 __all__ = [
-    "ESMC_PURE_TORCH_MIRRORS",
     "SUPPORTED_SOTA_ADAPTERS",
     "SplitSotaEncoder",
     "SplitHfVitEncoder",
     "SplitHfDinov3Encoder",
-    "SplitIJepaEncoder",
     "SplitTimmEvaEncoder",
     "SplitTipsv2HfEncoder",
-    "SplitCRadioV4Encoder",
+    "SplitCRadioV3Encoder",
     "SplitVjepa2Encoder",
     "SplitDashengEncoder",
-    "SplitEatSotaEncoder",
     "SplitOpenClipVitEncoder",
-    "SplitEsmcEncoder",
     "list_supported_sota_adapters",
     "wrap_split_sota_encoder",
     "build_split_sota_encoder",
     "load_cradio_direct_safetensors",
 ]
-
-ESMC_PURE_TORCH_MIRRORS: dict[str, str] = {
-    "esmc_300m": "Synthyra/ESMplusplus_small",
-    "esmc_600m": "Synthyra/ESMplusplus_large",
-}
 
 
 def _validate_positive_int(name: str, val: object, min_val: int = 1) -> int:
@@ -98,10 +87,6 @@ def _resolve_local_snapshot(path_str: str) -> str | None:
         if candidates:
             return str(candidates[-1])
     return None
-
-
-def _signature_param_names(fn: Callable[..., Any]) -> frozenset[str]:
-    return frozenset(inspect.signature(fn).parameters.keys())
 
 
 def _infer_hidden_dim(norm: nn.Module, spec_key: str) -> int:
@@ -273,14 +258,14 @@ class SplitSotaEncoder(nn.Module):
 
 
 class SplitHfVitEncoder(SplitSotaEncoder):
-    """Split HF ViT adapter for DINOv2, RAD-DINO, RAD-DINO-MAIRA-2, SigLIP2, and MedSigLIP."""
+    """Split HF ViT adapter for SigLIP-2 and standard HuggingFace vision transformers."""
 
     def __init__(
         self,
         base_model: nn.Module,
         *,
         spec_key: str,
-        unfreeze_top_k: int = 6,
+        unfreeze_top_k: int = 4,
         drop_prefix: int | None = None,
     ) -> None:
         vision = base_model.vision_model if hasattr(base_model, "vision_model") else base_model
@@ -345,7 +330,7 @@ class SplitHfDinov3Encoder(SplitSotaEncoder):
         base_model: nn.Module,
         *,
         spec_key: str = "dinov3_vitl16",
-        unfreeze_top_k: int = 6,
+        unfreeze_top_k: int = 4,
         drop_prefix: int | None = None,
     ) -> None:
         for attr in ("embeddings", "rope_embeddings", "layer", "norm"):
@@ -399,90 +384,15 @@ class SplitHfDinov3Encoder(SplitSotaEncoder):
         return _extract_tensor(blk(h))
 
 
-class SplitIJepaEncoder(SplitSotaEncoder):
-    """Split HuggingFace I-JEPA ViT encoder supporting both transformers 4.x (encoder.layer) and 5.x (layers)."""
-
-    def __init__(
-        self,
-        base_model: nn.Module,
-        *,
-        spec_key: str = "ijepa_vith14_1k",
-        unfreeze_top_k: int = 6,
-        drop_prefix: int | None = None,
-    ) -> None:
-        if not hasattr(base_model, "embeddings"):
-            raise ValueError(f"{spec_key}: expected HF IJepaModel with embeddings")
-        if hasattr(base_model, "encoder") and hasattr(base_model.encoder, "layer"):
-            layers = base_model.encoder.layer
-        elif hasattr(base_model, "layers"):
-            layers = base_model.layers
-        elif hasattr(base_model, "encoder") and hasattr(base_model.encoder, "layers"):
-            layers = base_model.encoder.layers
-        else:
-            raise ValueError(f"{spec_key}: expected HF IJepaModel with encoder.layer or layers")
-
-        norm = getattr(base_model, "layernorm", None) or getattr(base_model, "norm", None)
-        if norm is None:
-            raise ValueError(f"{spec_key}: expected HF IJepaModel with layernorm or norm")
-
-        resolved_drop = 0 if drop_prefix is None else int(drop_prefix)
-        hidden_dim = _infer_hidden_dim(norm, spec_key)
-        super().__init__(
-            spec_key=spec_key,
-            hidden_dim=hidden_dim,
-            layers=layers,
-            norm=norm,
-            unfreeze_top_k=unfreeze_top_k,
-            drop_prefix=resolved_drop,
-        )
-        self.embeddings: nn.Module = base_model.embeddings
-        cfg = getattr(base_model, "config", None)
-        img_sz = getattr(cfg, "image_size", 224)
-        self._native_image_size: tuple[int, int] = (
-            (int(img_sz[0]), int(img_sz[1])) if isinstance(img_sz, (tuple, list)) else (int(img_sz), int(img_sz))
-        )
-        self._finalize_freezing()
-
-    def _extra_frozen_modules(self) -> tuple[nn.Module, ...]:
-        return (self.embeddings,)
-
-    def _prepare_lower_input(self, x: Tensor, **kwargs: Any) -> tuple[Tensor, dict[str, Any]]:
-        if x.ndim != 4:
-            raise ValueError(f"{self.spec_key}: expected 4D image tensor (B, C, H, W), got {tuple(x.shape)}")
-        del kwargs
-        emb_param = next(self.embeddings.parameters(), None)
-        if emb_param is not None and x.is_floating_point() and x.dtype != emb_param.dtype:
-            x = x.to(dtype=emb_param.dtype)
-        need_interp = (int(x.shape[2]), int(x.shape[3])) != self._native_image_size
-        emb_params, _ = self._block_signature(self.embeddings)
-        if need_interp and "interpolate_pos_encoding" in emb_params:
-            h = self.embeddings(x, interpolate_pos_encoding=True)
-        else:
-            h = self.embeddings(x)
-        return _extract_tensor(h), {}
-
-    def _run_block(self, blk: nn.Module, h: Tensor, layer_idx: int, ctx: dict[str, Any]) -> Tensor:
-        del layer_idx, ctx
-        param_names, _ = self._block_signature(blk)
-        kwargs: dict[str, Any] = {}
-        if "attention_mask" in param_names:
-            kwargs["attention_mask"] = None
-        elif "head_mask" in param_names:
-            kwargs["head_mask"] = None
-        if kwargs:
-            return _extract_tensor(blk(h, **kwargs))
-        return _extract_tensor(blk(h))
-
-
 class SplitTimmEvaEncoder(SplitSotaEncoder):
-    """Split timm Eva / VisionTransformer adapter for DINOv3 S/B/L/H+, PE-Core, PE-Spatial, and UNI2-h."""
+    """Split timm Eva / VisionTransformer adapter for DINOv3, PE-Spatial, and TIPSv2 backbones."""
 
     def __init__(
         self,
         base_model: nn.Module,
         *,
         spec_key: str,
-        unfreeze_top_k: int = 6,
+        unfreeze_top_k: int = 4,
         drop_prefix: int | None = None,
     ) -> None:
         for attr in ("patch_embed", "blocks", "norm"):
@@ -620,23 +530,23 @@ class SplitTimmEvaEncoder(SplitSotaEncoder):
         return _extract_tensor(blk(h))
 
 
-class SplitCRadioV4Encoder(SplitSotaEncoder):
-    """Split NVIDIA C-RADIOv4 adapter preserving input_conditioner, CPE patch_generator, and summary stripping."""
+class SplitCRadioV3Encoder(SplitSotaEncoder):
+    """Split NVIDIA C-RADIOv3 adapter preserving input_conditioner, CPE patch_generator, and summary stripping."""
 
     def __init__(
         self,
         base_model: nn.Module,
         *,
-        spec_key: str = "c_radiov4_so400m",
-        unfreeze_top_k: int = 6,
+        spec_key: str = "c_radiov3_l",
+        unfreeze_top_k: int = 4,
         drop_prefix: int | None = None,
     ) -> None:
         radio = getattr(base_model, "radio_model", base_model)
         if not hasattr(radio, "model"):
-            raise ValueError(f"{spec_key}: expected C-RADIOv4 model exposing .model VisionTransformer")
+            raise ValueError(f"{spec_key}: expected C-RADIOv3 model exposing .model VisionTransformer")
         vit = radio.model
         if not hasattr(vit, "blocks") or not hasattr(vit, "norm"):
-            raise ValueError(f"{spec_key}: C-RADIOv4 backbone must expose .blocks and .norm")
+            raise ValueError(f"{spec_key}: C-RADIOv3 backbone must expose .blocks and .norm")
 
         patch_gen = getattr(vit, "patch_generator", None)
         if drop_prefix is not None:
@@ -667,7 +577,7 @@ class SplitCRadioV4Encoder(SplitSotaEncoder):
 
         if patch_gen is None:
             if not hasattr(vit, "patch_embed"):
-                raise ValueError(f"{spec_key}: C-RADIOv4 backbone has neither patch_generator nor patch_embed")
+                raise ValueError(f"{spec_key}: C-RADIOv3 backbone has neither patch_generator nor patch_embed")
             self.patch_embed: nn.Module | None = vit.patch_embed
             self.norm_pre: nn.Module = getattr(vit, "norm_pre", None) or nn.Identity()
             self.pos_drop: nn.Module = getattr(vit, "pos_drop", None) or nn.Identity()
@@ -740,8 +650,8 @@ class SplitVjepa2Encoder(SplitSotaEncoder):
         self,
         base_model: nn.Module,
         *,
-        spec_key: str = "vjepa2_vitl",
-        unfreeze_top_k: int = 6,
+        spec_key: str = "vjepa2_1_vitl_384",
+        unfreeze_top_k: int = 4,
         drop_prefix: int | None = None,
     ) -> None:
         enc = base_model.encoder if hasattr(base_model, "encoder") else base_model
@@ -866,13 +776,13 @@ class SplitVjepa2Encoder(SplitSotaEncoder):
 
 
 class SplitDashengEncoder(SplitSotaEncoder):
-    """Split Dasheng pure-SSL audio encoder (base / 0.6B / 1.2B) preserving long-clip chunking."""
+    """Split Dasheng pure-SSL audio encoder (0.6B) preserving long-clip chunking."""
 
     def __init__(
         self,
         base_model: nn.Module,
         *,
-        spec_key: str = "dasheng_base",
+        spec_key: str = "dasheng_0_6b",
         unfreeze_top_k: int = 4,
         drop_prefix: int | None = None,
     ) -> None:
@@ -995,75 +905,6 @@ class SplitDashengEncoder(SplitSotaEncoder):
         return h
 
 
-class SplitEatSotaEncoder(SplitSotaEncoder):
-    """Split EAT-base / EAT-large audio SSL adapter sharing one frozen lower-block pass."""
-
-    def __init__(
-        self,
-        base_model: nn.Module,
-        *,
-        spec_key: str = "eat_large",
-        unfreeze_top_k: int = 4,
-        drop_prefix: int | None = None,
-    ) -> None:
-        eat = base_model.model if hasattr(base_model, "model") else base_model
-        for attr in ("local_encoder", "extra_tokens", "pre_norm", "blocks"):
-            if not hasattr(eat, attr):
-                raise ValueError(f"{spec_key}: expected EAT model with attribute {attr!r}")
-
-        norm = getattr(eat, "norm", None) or nn.Identity()
-        resolved_drop = int(eat.extra_tokens.shape[1]) if drop_prefix is None else drop_prefix
-        hidden_dim = int(eat.extra_tokens.shape[-1])
-        super().__init__(
-            spec_key=spec_key,
-            hidden_dim=hidden_dim,
-            layers=eat.blocks,
-            norm=norm,
-            unfreeze_top_k=unfreeze_top_k,
-            drop_prefix=resolved_drop,
-        )
-
-        self.local_encoder: nn.Module = eat.local_encoder
-        self.fixed_positional_encoder: nn.Module | None = getattr(eat, "fixed_positional_encoder", None)
-        self.extra_tokens: nn.Parameter = eat.extra_tokens
-        self.pre_norm: nn.Module = eat.pre_norm
-        self.pos_drop: nn.Module = getattr(eat, "pos_drop", None) or nn.Identity()
-        self._finalize_freezing()
-
-    def _extra_frozen_modules(self) -> tuple[nn.Module, ...]:
-        mods: list[nn.Module] = [self.local_encoder, self.pre_norm, self.pos_drop]
-        if self.fixed_positional_encoder is not None:
-            mods.append(self.fixed_positional_encoder)
-        return tuple(mods)
-
-    def _extra_frozen_parameters(self) -> tuple[nn.Parameter, ...]:
-        return (self.extra_tokens,)
-
-    def _prepare_lower_input(self, x: Tensor, **kwargs: Any) -> tuple[Tensor, dict[str, Any]]:
-        del kwargs
-        if x.ndim == 3:
-            x_4d = x.unsqueeze(1)
-        elif x.ndim == 4:
-            x_4d = x
-        else:
-            raise ValueError(
-                f"{self.spec_key}: expected 3D (B, T, F) or 4D (B, 1, T, F) mel tensor, got {tuple(x.shape)}"
-            )
-        batch_size = x_4d.shape[0]
-        h = self.local_encoder(x_4d)
-        if self.fixed_positional_encoder is not None:
-            pos = self.fixed_positional_encoder(h, None)
-            if h.size(1) > pos.size(1):
-                raise ValueError(
-                    f"{self.spec_key}: patch sequence length {h.size(1)} exceeds positional table {pos.size(1)}"
-                )
-            h = h + pos[:, : h.size(1), :].to(device=h.device, dtype=h.dtype)
-        h = torch.cat((self.extra_tokens.expand(batch_size, -1, -1), h), dim=1)
-        h = self.pre_norm(h)
-        h = self.pos_drop(h)
-        return h, {}
-
-
 class SplitOpenClipVitEncoder(SplitSotaEncoder):
     """Split open_clip VisionTransformer adapter (e.g., OpenVision-2 ViT-L/14)."""
 
@@ -1072,7 +913,7 @@ class SplitOpenClipVitEncoder(SplitSotaEncoder):
         base_model: nn.Module,
         *,
         spec_key: str = "openvision2_vitl14_224",
-        unfreeze_top_k: int = 6,
+        unfreeze_top_k: int = 4,
         drop_prefix: int = 1,
     ) -> None:
         vis = base_model.visual if hasattr(base_model, "visual") else base_model
@@ -1133,159 +974,6 @@ class SplitOpenClipVitEncoder(SplitSotaEncoder):
         return h, {}
 
 
-class SplitEsmcEncoder(SplitSotaEncoder):
-    """Split ESM-C / ESM++ protein sequence SSL adapter for 300M and 600M backbones."""
-
-    def __init__(
-        self,
-        base_model: nn.Module,
-        *,
-        spec_key: str = "esmc_300m",
-        unfreeze_top_k: int = 6,
-        drop_prefix: int = 1,
-        drop_eos: bool = False,
-    ) -> None:
-        inner = base_model.model if (hasattr(base_model, "model") and not hasattr(base_model, "embed")) else base_model
-
-        rotary_emb: nn.Module | None = None
-        if hasattr(inner, "embed") and hasattr(inner, "transformer"):
-            embed = inner.embed
-            transformer = inner.transformer
-            if not hasattr(transformer, "blocks") or not hasattr(transformer, "norm"):
-                raise ValueError(f"{spec_key}: ESM-C transformer must expose .blocks and .norm")
-            layers = transformer.blocks
-            norm = transformer.norm
-        elif hasattr(inner, "embed_tokens") and hasattr(inner, "layers"):
-            embed = inner.embed_tokens
-            layers = inner.layers
-            norm = getattr(inner, "norm", None) or getattr(inner, "emb_layer_norm_after", None)
-            if norm is None:
-                raise ValueError(f"{spec_key}: HF ESMC model missing final norm")
-            rotary_emb = getattr(inner, "rotary_emb", None)
-        else:
-            raise ValueError(
-                f"{spec_key}: expected ESM-C/ESM++ model with (embed, transformer.blocks/norm) "
-                "or HF EsmcModel with (embed_tokens, layers, norm)"
-            )
-
-        hidden_dim = int(embed.embedding_dim) if hasattr(embed, "embedding_dim") else _infer_hidden_dim(norm, spec_key)
-        super().__init__(
-            spec_key=spec_key,
-            hidden_dim=hidden_dim,
-            layers=layers,
-            norm=norm,
-            unfreeze_top_k=unfreeze_top_k,
-            drop_prefix=drop_prefix,
-        )
-        self.embed: nn.Module = embed
-        self.rotary_emb: nn.Module | None = rotary_emb
-        self.drop_eos: bool = bool(drop_eos)
-        cfg = getattr(inner, "config", getattr(base_model, "config", None))
-        self.pad_token_id: int | None = getattr(cfg, "pad_token_id", 1)
-        self._finalize_freezing()
-
-    def _extra_frozen_modules(self) -> tuple[nn.Module, ...]:
-        if self.rotary_emb is not None:
-            return (self.embed, self.rotary_emb)
-        return (self.embed,)
-
-    def _prepare_lower_input(
-        self,
-        x: Tensor,
-        *,
-        attention_mask: Tensor | None = None,
-        sequence_id: Tensor | None = None,
-        **kwargs: Any,
-    ) -> tuple[Tensor, dict[str, Any]]:
-        del kwargs
-        if x.ndim != 2:
-            raise ValueError(f"{self.spec_key}: expected 2D protein token IDs (B, L), got {tuple(x.shape)}")
-        if x.is_floating_point():
-            raise ValueError(f"{self.spec_key}: input_ids must have integer dtype, got {x.dtype}")
-
-        min_len = self.drop_prefix + (1 if self.drop_eos else 0) + 1
-        if x.shape[1] < min_len:
-            raise ValueError(
-                f"{self.spec_key}: sequence length {x.shape[1]} too short for "
-                f"drop_prefix={self.drop_prefix}, drop_eos={self.drop_eos}"
-            )
-
-        if attention_mask is not None and attention_mask.shape != x.shape:
-            raise ValueError(
-                f"{self.spec_key}: attention_mask shape {tuple(attention_mask.shape)} != input_ids {tuple(x.shape)}"
-            )
-        if sequence_id is not None and sequence_id.shape != x.shape:
-            raise ValueError(
-                f"{self.spec_key}: sequence_id shape {tuple(sequence_id.shape)} != input_ids {tuple(x.shape)}"
-            )
-
-        if attention_mask is None and sequence_id is None and self.pad_token_id is not None:
-            non_pad = x.ne(self.pad_token_id)
-            if not bool(non_pad.all()):
-                attention_mask = non_pad
-
-        h = self.embed(x)
-
-        mask_2d: Tensor | None = None
-        mask_4d: Tensor | None = None
-        if sequence_id is not None:
-            if sequence_id.dtype == torch.bool:
-                mask_2d = sequence_id
-                mask_4d = mask_2d[:, None, None, :]
-            else:
-                mask_2d = sequence_id.ge(0)
-                same_seq = sequence_id.unsqueeze(-1).eq(sequence_id.unsqueeze(-2))
-                # Padding queries attend to real keys so SDPA softmax stays finite (no all-False row).
-                valid_key = mask_2d.unsqueeze(-2)
-                query_ok = same_seq | (~mask_2d.unsqueeze(-1))
-                mask_4d = (query_ok & valid_key).unsqueeze(1)
-        elif attention_mask is not None:
-            mask_2d = attention_mask.bool()
-            mask_4d = mask_2d[:, None, None, :]
-
-        pos_emb: Any = None
-        if self.rotary_emb is not None:
-            pos_ids = torch.arange(x.shape[1], device=x.device).unsqueeze(0).expand(x.shape[0], -1)
-            pos_emb = self.rotary_emb(h, pos_ids)
-
-        ctx = {
-            "attention_mask": mask_2d,
-            "attention_mask_2d": mask_2d,
-            "attention_mask_4d": mask_4d,
-            "sequence_id": sequence_id if sequence_id is not None else mask_2d,
-            "position_embeddings": pos_emb,
-        }
-        return h, ctx
-
-    def _run_block(self, blk: nn.Module, h: Tensor, layer_idx: int, ctx: dict[str, Any]) -> Tensor:
-        del layer_idx
-        param_names, _ = self._block_signature(blk)
-        kwargs: dict[str, Any] = {}
-        if "attention_mask_2d" in param_names:
-            kwargs["attention_mask_2d"] = ctx["attention_mask_2d"]
-        if "attention_mask_4d" in param_names:
-            kwargs["attention_mask_4d"] = ctx["attention_mask_4d"]
-        if "flex_block_mask" in param_names:
-            kwargs["flex_block_mask"] = None
-        if "sequence_id" in param_names:
-            kwargs["sequence_id"] = ctx["sequence_id"]
-        if "attention_mask" in param_names and "attention_mask_2d" not in param_names:
-            kwargs["attention_mask"] = ctx["attention_mask"]
-        if "position_embeddings" in param_names and ctx["position_embeddings"] is not None:
-            kwargs["position_embeddings"] = ctx["position_embeddings"]
-        if kwargs:
-            return _extract_tensor(blk(h, **kwargs))
-        return _extract_tensor(blk(h))
-
-    def _postprocess_tokens(self, h: Tensor, ctx: dict[str, Any]) -> Tensor:
-        out = super()._postprocess_tokens(h, ctx)
-        if self.drop_eos:
-            if out.shape[1] <= 1:
-                raise ValueError(f"{self.spec_key}: cannot drop EOS from length-{out.shape[1]} sequence")
-            out = out[:, :-1, :]
-        return out
-
-
 class SplitTipsv2HfEncoder(SplitSotaEncoder):
     """Split HF TIPSv2 adapter for google/tipsv2-* checkpoints exposing .vision_encoder and register_tokens."""
 
@@ -1293,8 +981,8 @@ class SplitTipsv2HfEncoder(SplitSotaEncoder):
         self,
         base_model: nn.Module,
         *,
-        spec_key: str = "tipsv2_vitb14",
-        unfreeze_top_k: int = 6,
+        spec_key: str = "tipsv2_vitl14",
+        unfreeze_top_k: int = 4,
         drop_prefix: int | None = None,
     ) -> None:
         vit = base_model.vision_encoder if hasattr(base_model, "vision_encoder") else base_model
@@ -1395,7 +1083,7 @@ SUPPORTED_SOTA_ADAPTERS: dict[str, type[SplitSotaEncoder]] = {
     "dinov3_vitb16": SplitTimmEvaEncoder,
     "dinov3_vitl16": SplitHfDinov3Encoder,
     "openvision2_vitl14_224": SplitOpenClipVitEncoder,
-    "c_radiov3_l": SplitCRadioV4Encoder,
+    "c_radiov3_l": SplitCRadioV3Encoder,
     "pe_spatial_l14_448": SplitTimmEvaEncoder,
     "tipsv2_vitl14": SplitTimmEvaEncoder,
     "siglip2_vitl16_512": SplitHfVitEncoder,
@@ -1444,7 +1132,7 @@ def wrap_split_sota_encoder(
     spec_key: str,
     base_model: nn.Module,
     *,
-    unfreeze_top_k: int = 6,
+    unfreeze_top_k: int = 4,
     **adapter_kwargs: Any,
 ) -> SplitSotaEncoder:
     """Wrap an already-instantiated backbone into its verified SplitSotaEncoder adapter."""
@@ -1516,37 +1204,6 @@ def _stage_local_remote_code_modules(source: str | Path) -> Path | None:
     return dst_root
 
 
-@contextlib.contextmanager
-def _esmc_attn_implementation_compat(pretrained_cls: type[Any]) -> Iterator[None]:
-    """Accept FastPLMs ``allow_all_kernels`` kwarg on Transformers <5 ``PreTrainedModel``."""
-    orig = getattr(pretrained_cls, "_check_and_adjust_attn_implementation", None)
-    if orig is None:
-        yield
-        return
-    try:
-        params = inspect.signature(orig).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "allow_all_kernels" in params:
-        yield
-        return
-
-    def _compat(
-        self: Any,
-        attn_implementation: str | None,
-        is_init_check: bool = False,
-        allow_all_kernels: bool = False,
-    ) -> str:
-        del allow_all_kernels
-        return orig(self, attn_implementation, is_init_check=is_init_check)
-
-    setattr(pretrained_cls, "_check_and_adjust_attn_implementation", _compat)
-    try:
-        yield
-    finally:
-        setattr(pretrained_cls, "_check_and_adjust_attn_implementation", orig)
-
-
 def _load_backbone(
     spec: EncoderSpec,
     *,
@@ -1615,7 +1272,6 @@ def _load_backbone(
         return model.to(dtype=dtype) if dtype is not None else model
 
     if spec.loader in ("transformers", "custom_remote_code"):
-        import transformers
         from transformers import AutoModel
 
         load_kwargs: dict[str, Any] = {
@@ -1628,21 +1284,10 @@ def _load_backbone(
         if is_local and load_kwargs["trust_remote_code"]:
             _stage_local_remote_code_modules(source)
 
-        if spec.family in ("siglip2", "medsiglip"):
+        if spec.family == "siglip2":
             from transformers import SiglipVisionModel
 
             return SiglipVisionModel.from_pretrained(source, **load_kwargs)
-
-        if spec.family == "esmc":
-            load_kwargs.setdefault("attn_implementation", "sdpa")
-            if not is_local:
-                has_esm_pkg = importlib.util.find_spec("esm") is not None
-                tf_major = int(transformers.__version__.split(".", 1)[0])
-                if not has_esm_pkg and tf_major < 5 and spec.key in ESMC_PURE_TORCH_MIRRORS:
-                    source = ESMC_PURE_TORCH_MIRRORS[spec.key]
-                    load_kwargs["trust_remote_code"] = True
-            with _esmc_attn_implementation_compat(transformers.PreTrainedModel):
-                return AutoModel.from_pretrained(source, **load_kwargs)
 
         return AutoModel.from_pretrained(source, **load_kwargs)
 
@@ -1697,7 +1342,7 @@ def load_cradio_direct_safetensors(
 
 def build_split_sota_encoder(
     spec_key: str,
-    unfreeze_top_k: int = 6,
+    unfreeze_top_k: int = 4,
     device: torch.device | str | None = None,
     *,
     model_path: str | None = None,
@@ -1706,7 +1351,7 @@ def build_split_sota_encoder(
     local_files_only: bool = False,
     **adapter_kwargs: Any,
 ) -> SplitSotaEncoder:
-    """Load any supported SOTA encoder from sota_registry and wrap it as a SplitSotaEncoder."""
+    """Load any supported encoder from ``SOTA_ENCODERS`` and wrap it as a ``SplitSotaEncoder``."""
     spec = get_encoder(spec_key)
     if spec_key not in SUPPORTED_SOTA_ADAPTERS:
         raise ValueError(

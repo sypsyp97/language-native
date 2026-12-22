@@ -1,4 +1,4 @@
-"""Offline CPU contracts for the public 3.0 release."""
+"""Offline CPU contracts for the public 4.1 release."""
 
 import json
 import math
@@ -17,7 +17,8 @@ from safetensors.torch import load_file, save_file
 from torch import nn
 
 from language_native.bridge.text_bridge import LinearBridge
-from language_native.core import geometry, math_upgrades, objectives, schur_kl
+from language_native import core
+from language_native.core import math_upgrades, schur_kl
 from language_native.core import intrinsic_geometry as intrinsic
 from language_native.core.orthogonal_split import EtaForcingConfig, EtaForcingHead
 from language_native.core.step_objective import (
@@ -46,7 +47,7 @@ def test_covariance_kl_joint_rotation_and_anisotropy():
     q = torch.tensor([[0.6, -0.8], [0.8, 0.6]], dtype=torch.float64)
     teacher = torch.tensor([[4, 0], [-4, 0], [0, 1], [0, -1]], dtype=q.dtype)
     student = teacher @ torch.tensor([[0.7, 0.2], [0.1, 1.5]], dtype=q.dtype)
-    kl = objectives.compute_gaussian_cov_kl_fp64
+    kl = core.compute_gaussian_cov_kl_fp64
     assert abs(kl(student, student)[0].item()) < 1e-10
     original = kl(student, teacher)[0]
     assert original > 1e-3
@@ -59,12 +60,12 @@ def test_frame_free_losses_have_separate_zero_frame_gradients(monkeypatch):
     terms = {}
 
     def record_geom(*args, **kwargs):
-        loss, stats = objectives.compute_gaussian_cov_kl_fp64(*args, **kwargs)
+        loss, stats = core.compute_gaussian_cov_kl_fp64(*args, **kwargs)
         terms["loss_geom"] = loss
         return loss, stats
 
     def record_ssl(*args, **kwargs):
-        loss = objectives.compute_private_profile_nll(*args, **kwargs)
+        loss = core.compute_private_profile_nll(*args, **kwargs)
         terms["loss_ssl"] = loss
         return loss
 
@@ -74,13 +75,13 @@ def test_frame_free_losses_have_separate_zero_frame_gradients(monkeypatch):
     teacher = torch.randn_like(student)
     q = torch.eye(4).roll(2, 1).requires_grad_()
     z = student @ q[:, :2]
-    total, stats = objectives.compute_unit_weighted_objective(
+    total, stats = core.compute_unit_weighted_objective(
         student, teacher, q, z, torch.randn_like(z), paired_mask=torch.zeros(3, dtype=torch.bool)
     )
     assert stats["loss_align"] == 0
     assert set(terms) == {"loss_geom", "loss_ssl"}
-    expected_geom, _ = objectives.compute_gaussian_cov_kl_fp64(student, teacher)
-    expected_ssl = objectives.compute_private_profile_nll(student[..., :2], teacher[..., :2])
+    expected_geom, _ = core.compute_gaussian_cov_kl_fp64(student, teacher)
+    expected_ssl = core.compute_private_profile_nll(student[..., :2], teacher[..., :2])
     torch.testing.assert_close(terms["loss_geom"], expected_geom)
     torch.testing.assert_close(terms["loss_ssl"], expected_ssl)
     for key, loss in terms.items():
@@ -98,7 +99,7 @@ def test_schur_rates(correlated):
     private = torch.tensor([[1.0], [1.0], [-1.0], [-1.0]])
     if correlated:
         private += shared
-    rates = objectives.compute_schur_coding_rate_diagnostics(shared, private, scale=1.0)
+    rates = core.compute_schur_coding_rate_diagnostics(shared, private, scale=1.0)
     conditional = rates["R_p_given_s"]
     torch.testing.assert_close(rates["R_total"], rates["R_s"] + conditional, atol=1e-6, rtol=0)
     assert rates["R_p"] >= conditional >= 0
@@ -112,7 +113,7 @@ def test_schur_rates(correlated):
 
 
 def test_log_polar_angular_and_radial_terms():
-    dist = objectives.compute_log_polar_distance
+    dist = core.compute_log_polar_distance
     x = torch.eye(3, dtype=torch.float64)
     y = 3 * x[:2]
     torch.testing.assert_close(dist(x, y), dist(y, x).T)
@@ -121,6 +122,7 @@ def test_log_polar_angular_and_radial_terms():
 
 
 def test_published_step_config():
+    assert "eta_target" not in PUBLISHED_STEP_CONFIG
     # The published configuration names the loss mode "recipe".
     assert PUBLISHED_STEP_CONFIG["recipe"] == "unit_weighted"
     if "loss_mode" in PUBLISHED_STEP_CONFIG:
@@ -142,7 +144,7 @@ def test_unit_weighted_backward(use_step):
     else:
         frame = torch.eye(6, requires_grad=True)
         z = (student @ frame[:, :3]) @ torch.randn(3, 4)
-        total, stats = objectives.compute_unit_weighted_objective(student, teacher, frame, z, target)
+        total, stats = core.compute_unit_weighted_objective(student, teacher, frame, z, target)
     torch.testing.assert_close(stats["loss_align"], (stats["loss_global"] + stats["loss_tok"]) / 2)
     torch.testing.assert_close(total, stats["loss_align"] + stats["loss_ssl"] + stats["loss_geom"])
     assert min(stats["loss_align"], stats["loss_ssl"], stats["loss_geom"]) > 0
@@ -155,10 +157,10 @@ def test_unit_weighted_backward(use_step):
 @pytest.mark.parametrize("count", [1, 3, 8])
 def test_modal_columns_preserve_single_key_mass(count):
     dtype = torch.float64
-    bias = geometry.modality_attention_log_bias(count, dtype=dtype)
+    bias = math_upgrades.modality_attention_log_bias(count, dtype=dtype)
     assert torch.equal(bias, torch.full_like(bias, -math.log(count)))
     keys = torch.arange(count + 3)[None]
-    mask = geometry.build_mass_invariant_sdpa_mask(
+    mask = math_upgrades.build_mass_invariant_sdpa_mask(
         torch.tensor([[0, count + 2]]), keys, keys != count + 2,
         insert_pos=1, stream_lengths=count, dtype=dtype,
     )
@@ -613,6 +615,16 @@ def test_audio_marker_and_spliced_inputs(video, ids, pos, delimiter):
     assert inputs["attention_mask"].tolist() == [mask[:pos] + [1] * len(delimiter) + mask[pos:]]
     assert inputs["mm_token_type_ids"].tolist() == [types[:pos] + [0] * len(delimiter) + types[pos:]]
 
+    assert "audio" not in hybrid._DEFAULT_MODALITY_QUESTIONS
+    suffixed, index = hybrid.build_qwen4_audio_plugin_inputs(
+        torch.tensor([ids]), torch.tensor([mask]), tokenizer=tokenizer, has_video=video,
+        mm_token_type_ids=torch.tensor([types]), audio_suffix="\n",
+    )
+    assert index == insert
+    for key, token in [("input_ids", 10), ("attention_mask", 1), ("mm_token_type_ids", 0)]:
+        row = inputs[key][0].tolist()
+        assert suffixed[key].tolist() == [row[:index] + [token] + row[index:]]
+
 
 class TinySeriesBackbone(nn.Module):
     def __init__(self):
@@ -638,7 +650,7 @@ def adapter():
 
 @pytest.mark.parametrize("text", ["", "context", 0, [], torch.tensor([1, 2])])
 def test_series_rejects_non_none_text(adapter, text):
-    for entry in (adapter.encode, adapter.forecast):
+    for entry in (adapter.encode, adapter.forecast, adapter.forward_student_and_teacher):
         with pytest.raises(ValueError, match="text must be None"):
             entry(torch.ones(1, 8), torch.ones(1, 8), text=text)
 
@@ -708,7 +720,7 @@ def test_release_registry_and_split_adapters():
     assert set(registry.SOTA_LLMS) == {
         "qwen3_14b", "llama3_2_3b_instruct", "smollm3_3b", "nemotron3_4b",
         "olmo3_7b", "qwen3_8b", "qwen3_5_27b", "qwen3_32b", "nemotron3_30b_a3b",
-        "llama3_3_70b_instruct_fp8", "qwen4_35b_a3b", "deepseek_v4_1_284b",
+        "llama3_3_70b_instruct_fp8", "qwen4_35b_a3b", "deepseek_v4_flash_0731", "inkling_2_mini",
         "flung_8b", "llada_8b", "k2_horizon_3_7b",
     }
     assert set(registry.SOTA_GENERATORS) == {"z_image_turbo", "flux3_image_klein"}

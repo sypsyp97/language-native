@@ -1,11 +1,34 @@
-"""Mid-layer splicing adapters across Transformer, hybrid, MoE, and non-AR LLM families."""
+"""Mid-layer splicing adapters across Transformer, hybrid, MoE, looped-MoE, and non-AR LLM families."""
 
 from __future__ import annotations
 
-from language_native.splicing.base import CedConfig, CedMultimodalLM
+from language_native.splicing.base import CedConfig, CedMultimodalLM, ModalityProjector
+from language_native.splicing.gated_deltanet import (
+    CedHybridMultimodalLM,
+    HybridCompatReport,
+    inspect_hybrid_compatibility,
+    unwrap_hybrid_text_lm,
+)
 from language_native.splicing.hyper_connections import score_pmi_mcq, splice_hyper_connection_streams
+from language_native.splicing.looped_moe import (
+    INKLING2_DEFAULT_EMBED_LAYER,
+    INKLING2_DEFAULT_K,
+    INKLING2_DEFAULT_PRELUDE_LAYER,
+    INKLING2_HIDDEN_SIZE,
+    TwoStreamBWProjector,
+    expand_loop_attention_mask,
+    splice_dual_stream_loop_state,
+)
+from language_native.splicing.mamba2_hybrid import (
+    SUPPORTED_BLOCK_TYPES,
+    CedNemotronMultimodalLM,
+    NemotronCompatReport,
+    inspect_nemotron_compatibility,
+    unwrap_nemotron_text_lm,
+)
 from language_native.splicing.non_ar import (
     FLUNG_DEFAULT_BLOCK_SIZE,
+    FLUNG_DEFAULT_SPLIT_LAYER,
     LLADA_DEFAULT_MASK_ID,
     LLADA_DEFAULT_SPLIT_LAYER,
     build_flung_splice_masks,
@@ -14,6 +37,15 @@ from language_native.splicing.non_ar import (
     flung_prefill_spliced,
     llada_forward_spliced,
     select_non_ar_mid_layer,
+)
+from language_native.splicing.prompts import (
+    AV_JOINT_PREFILL,
+    CHAT_MODALITY_SENTINEL,
+    SINGLE_STREAM_PREFILLS,
+    UNPREFILLED_TARGETS,
+    format_joint_av_prompt,
+    format_single_stream_prompt,
+    is_model_refusal,
 )
 from language_native.splicing.qwen4_hybrid import (
     DEFAULT_AUDIO_PLUGIN_DELIMITER,
@@ -33,6 +65,19 @@ from language_native.splicing.qwen4_hybrid import (
     splice_qwen4_hc_streams,
     validate_qwen4_split_layer,
 )
+from language_native.splicing.sharded_frontier import (
+    ShardedCedMultimodalLM,
+    ShardedCompatibilityReport,
+    ced_config_from_lm,
+    get_module_device,
+    inspect_sharded_compatibility,
+)
+from language_native.splicing.transformers_hf import (
+    CedNativeHFMultimodalLM,
+    NativeHFCompatReport,
+    inspect_native_hf_compatibility,
+    verify_native_hf_forward_parity,
+)
 from language_native.splicing.vlm_audio_omni import (
     apply_audio_delimiter,
     format_prompt_with_splice_marker,
@@ -43,13 +88,27 @@ from language_native.splicing.vlm_audio_omni import (
 )
 
 __all__ = [
+    "AV_JOINT_PREFILL",
+    "CHAT_MODALITY_SENTINEL",
     "CedConfig",
+    "CedHybridMultimodalLM",
     "CedMultimodalLM",
+    "CedNativeHFMultimodalLM",
+    "CedNemotronMultimodalLM",
     "DEFAULT_AUDIO_PLUGIN_DELIMITER",
     "FLUNG_DEFAULT_BLOCK_SIZE",
+    "FLUNG_DEFAULT_SPLIT_LAYER",
+    "HybridCompatReport",
+    "INKLING2_DEFAULT_EMBED_LAYER",
+    "INKLING2_DEFAULT_K",
+    "INKLING2_DEFAULT_PRELUDE_LAYER",
+    "INKLING2_HIDDEN_SIZE",
     "LLADA_DEFAULT_MASK_ID",
     "LLADA_DEFAULT_SPLIT_LAYER",
+    "ModalityProjector",
     "MultiStreamBWProjector",
+    "NativeHFCompatReport",
+    "NemotronCompatReport",
     "QWEN4_AUDIO_PLUGIN_SPLIT_LAYER",
     "QWEN4_GDN_SPLIT_LAYER",
     "QWEN4_HC_COUNT",
@@ -58,24 +117,44 @@ __all__ = [
     "QWEN4_VISION_END_TOKEN_ID",
     "QWEN4_VISION_START_TOKEN",
     "QWEN4_VISION_START_TOKEN_ID",
+    "SINGLE_STREAM_PREFILLS",
+    "SUPPORTED_BLOCK_TYPES",
+    "ShardedCedMultimodalLM",
+    "ShardedCompatibilityReport",
+    "TwoStreamBWProjector",
+    "UNPREFILLED_TARGETS",
     "apply_audio_delimiter",
     "build_flung_splice_masks",
     "build_llada_pre_splice_bias",
     "build_qwen4_audio_plugin_inputs",
     "build_qwen4_vdelim_prompt",
+    "ced_config_from_lm",
+    "expand_loop_attention_mask",
     "find_qwen4_audio_plugin_pos",
     "flung_forward_decode_spliced",
     "flung_prefill_spliced",
+    "format_joint_av_prompt",
     "format_prompt_with_splice_marker",
+    "format_single_stream_prompt",
+    "get_module_device",
+    "inspect_hybrid_compatibility",
+    "inspect_native_hf_compatibility",
+    "inspect_nemotron_compatibility",
+    "inspect_sharded_compatibility",
     "is_audio_meta_complaint",
+    "is_model_refusal",
     "llada_forward_spliced",
     "normalize_audio_delimiter",
     "pool_audio_tokens_masked",
     "resolve_qwen4_vision_delimiter_ids",
     "score_pmi_mcq",
     "select_non_ar_mid_layer",
+    "splice_dual_stream_loop_state",
     "splice_hyper_connection_streams",
     "splice_qwen4_hc_streams",
+    "unwrap_hybrid_text_lm",
+    "unwrap_nemotron_text_lm",
     "validate_modality_token_grids",
     "validate_qwen4_split_layer",
+    "verify_native_hf_forward_parity",
 ]

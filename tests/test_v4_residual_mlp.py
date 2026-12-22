@@ -13,7 +13,7 @@ from language_native import core
 def test_release_version():
     path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     project = tomllib.loads(path.read_text())["project"]
-    assert project["version"] == language_native.__version__ == "4.0.0"
+    assert project["version"] == language_native.__version__ == "4.1.0"
 
 
 def test_core_exports():

@@ -99,8 +99,8 @@ def inspect_hybrid_compatibility(base_lm: nn.Module, split_layer: int) -> Hybrid
     for i, lt in enumerate(layer_types):
         if getattr(layers[i], "block_type", lt) != lt:
             reasons.append(f"layers[{i}].block_type={getattr(layers[i], 'block_type', None)!r} != layer_types[{i}]={lt!r}")
-    if not (0 < split_layer <= len(layers)):
-        reasons.append(f"split_layer={split_layer} out of range (1..{len(layers)})")
+    if not (0 < split_layer < len(layers)):
+        reasons.append(f"split_layer={split_layer} out of range (1..{len(layers) - 1})")
     if lm_head is None:
         reasons.append("lm_head missing")
     for name in ("embed_tokens", "norm", "rotary_emb"):
@@ -409,8 +409,6 @@ class CedHybridMultimodalLM(nn.Module):
 
         slot_lens = [int(s.shape[1]) for s in raw_slots]
         m_len = sum(slot_lens)
-
-        layers = text.layers
 
         # Phase 1: lower layers over text only.
         pos3_lo, text_pos_lo = self._pos_ids_4(0, t_len, bsz, hidden.device)

@@ -9,7 +9,7 @@ headless (``devin --model <model> -p -- <prompt>``) once per batch.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass
 import hashlib
 import json
@@ -29,7 +29,6 @@ DEFAULT_API_URL = "https://api.blablador.fz-juelich.de/v1/chat/completions"
 DEFAULT_MODEL = "glm-5-3-flash-low"
 SECONDARY_MODEL = "deepseek-v4.1-flash-at-hzdr"
 CALIBRATED_DUAL_JUDGES: tuple[str, str] = (DEFAULT_MODEL, SECONDARY_MODEL)
-FALLBACK_MODEL = ""
 VALID_REASONING_EFFORTS = ("low", "high", "xhigh", "max")
 RUBRIC_VERSION = "v3"
 DEFAULT_BATCH_SIZE = 50
@@ -121,36 +120,40 @@ def build_chat_template_kwargs(*, enable_thinking: bool, reasoning_effort: str) 
     return {"enable_thinking": True, "reasoning_effort": validated_effort}
 
 
-def resolve_api_key(explicit_key: str | None = None) -> str:
-    """Resolve Blablador API key from override, `BLABLADOR_API_KEY`, or macOS Keychain."""
+def _is_blablador_url(api_url: str) -> bool:
+    low = str(api_url).lower()
+    return ("blablador" in low) or ("fz-juelich" in low)
+
+
+def resolve_api_key(explicit_key: str | None = None, *, api_url: str = DEFAULT_API_URL) -> str:
+    """Resolve judge API key without leaking ``OPENAI_API_KEY`` to Blablador endpoints.
+
+    For Blablador endpoints (default), checks ``explicit_key`` then ``BLABLADOR_API_KEY`` only.
+    For other OpenAI-compatible endpoints, checks ``explicit_key``, ``OPENAI_API_KEY``, then ``BLABLADOR_API_KEY``.
+    """
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
-    env_key = os.environ.get("BLABLADOR_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    try:
-        proc = subprocess.run(
-            ["security", "find-generic-password", "-s", "blablador-api", "-w"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError(
-            "Blablador API key unavailable: set BLABLADOR_API_KEY or add macOS keychain item 'blablador-api'"
-        ) from exc
-    key = proc.stdout.strip()
-    if not key:
-        raise RuntimeError("Blablador API key resolved to an empty string")
-    return key
+    env_names = ("BLABLADOR_API_KEY",) if _is_blablador_url(api_url) else ("OPENAI_API_KEY", "BLABLADOR_API_KEY")
+    for env_name in env_names:
+        env_key = os.environ.get(env_name, "").strip()
+        if env_key:
+            return env_key
+    expected = "BLABLADOR_API_KEY" if _is_blablador_url(api_url) else "OPENAI_API_KEY or BLABLADOR_API_KEY"
+    raise RuntimeError(f"Judge API key unavailable for {api_url}: set {expected}")
 
 
 def infer_modality(task_name: str) -> str:
-    """Infer modality label from normalized task name."""
+    """Infer modality label from normalized task name across all five paper modalities."""
     lower = str(task_name).lower()
-    if any(tok in lower for tok in ("clotho", "audio", "sound", "music", "speech")):
+    if any(tok in lower for tok in ("chronos", "fev", "m4_", "timeseries", "time_series", "forecast")):
+        return "timeseries"
+    if any(tok in lower for tok in ("fmri", "nsd", "brain", "cortical")):
+        return "fmri"
+    if any(tok in lower for tok in ("msrvtt", "msr_vtt", "video", "valor", "mvbench", "tempcompass", "perception_test")):
+        return "video"
+    if any(tok in lower for tok in ("clotho", "audiocaps", "audio", "sound", "music", "speech")):
         return "audio"
-    if any(tok in lower for tok in ("coco", "flickr", "image", "vision", "vqa", "count")):
+    if any(tok in lower for tok in ("coco", "flickr", "nocaps", "image", "vision", "vqa", "count", "pope", "mmstar")):
         return "vision"
     return "multimodal"
 
@@ -173,22 +176,8 @@ def _is_task_dict(val: Any) -> bool:
     return isinstance(val, dict) and bool(val) and all(_is_row_list(v) for v in val.values())
 
 
-def _canonical_v2_item_id(task: str, row: dict[str, Any], occ_counter: Counter[tuple[str, tuple[str, ...]]]) -> str:
-    if "item_id" in row and row["item_id"] is not None and str(row["item_id"]) != "":
-        return str(row["item_id"])
-    if "image_id" in row and row["image_id"] is not None and str(row["image_id"]) != "":
-        return f"image:{row['image_id']}"
-    answer = str(row.get("answer", ""))
-    refs = _normalize_refs(row)
-    sig = (answer, refs)
-    occ = occ_counter[sig]
-    occ_counter[sig] += 1
-    digest = hashlib.sha256(json.dumps([task, answer, list(refs), occ], ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-    return f"p9:{task}:{digest}"
-
-
-def _extract_cell_task_maps(payload: dict[str, Any], path: Path) -> tuple[str, dict[str, dict[str, list[dict[str, Any]]]]]:
-    """Auto-detect the samples JSON layout into `{cell_key -> {task -> rows}}`."""
+def _extract_cell_task_maps(payload: dict[str, Any], path: Path) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Auto-detect flat or nested samples JSON layout into ``{cell_key -> {task -> rows}}``."""
     if not isinstance(payload, dict) or not payload:
         raise ValueError(f"samples file must be a non-empty JSON object: {path}")
 
@@ -203,7 +192,7 @@ def _extract_cell_task_maps(payload: dict[str, Any], path: Path) -> tuple[str, d
             out: dict[str, dict[str, list[dict[str, Any]]]] = {}
             for cell_name, tasks in payload.items():
                 out[str(cell_name)] = {str(t): list(rows) for t, rows in tasks.items()}
-            return "v2", out
+            return out
 
     flat: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for mode, mode_val in payload.items():
@@ -222,7 +211,7 @@ def _extract_cell_task_maps(payload: dict[str, Any], path: Path) -> tuple[str, d
                     if not isinstance(cell_val, dict):
                         raise ValueError(f"unexpected structure under {mode}/{sub_key}/{cell_name} in {path}")
                     flat[f"{mode}/{sub_key}/{cell_name}"] = {str(t): list(rows) for t, rows in cell_val.items()}
-    return "v2", flat
+    return flat
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
@@ -238,9 +227,9 @@ def _load_sample_records_and_slots(
     tasks_filter: Sequence[str] | None = None,
     cells_filter: Sequence[str] | None = None,
 ) -> tuple[list[SampleItem], list[tuple[str, str, str]]]:
-    """Load `v2` or `v2` samples JSON into strictly keyed `SampleItem` records and declared slots."""
+    """Load flat or nested samples JSON into strictly keyed ``SampleItem`` records and declared slots."""
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    fmt, cell_task_map = _extract_cell_task_maps(payload, Path(path))
+    cell_task_map = _extract_cell_task_maps(payload, Path(path))
     task_allow = set(tasks_filter) if tasks_filter else None
     cell_allow = set(cells_filter) if cells_filter else None
 
@@ -254,20 +243,16 @@ def _load_sample_records_and_slots(
                 continue
             declared_slots.append((run_label, task_name, cell_name))
             seen_ids: set[str] = set()
-            occ_counter: Counter[tuple[str, tuple[str, ...]]] = Counter()
             for row_idx, row in enumerate(rows):
                 row_split = str(row.get("split", "")).strip()
                 if row_split.lower() == "sel":
                     raise ValueError(f"Sealed split=='sel' forbidden in {path} at cell={cell_name!r}, task={task_name!r}, row={row_idx}")
-                if fmt == "v2":
-                    raw_id = row.get("item_id")
-                    if raw_id is None or str(raw_id) == "":
-                        raise ValueError(
-                            f"missing required 'item_id' in {path} at cell={cell_name!r}, task={task_name!r}, row={row_idx}"
-                        )
-                    item_id = str(raw_id)
-                else:
-                    item_id = _canonical_v2_item_id(task_name, row, occ_counter)
+                raw_id = row.get("item_id")
+                if raw_id is None or str(raw_id) == "":
+                    raise ValueError(
+                        f"missing required 'item_id' in {path} at cell={cell_name!r}, task={task_name!r}, row={row_idx}"
+                    )
+                item_id = str(raw_id)
                 if item_id in seen_ids:
                     raise ValueError(
                         f"duplicate item_id {item_id!r} in {path} at cell={cell_name!r}, task={task_name!r}"
@@ -296,7 +281,7 @@ def load_sample_records(
     tasks_filter: Sequence[str] | None = None,
     cells_filter: Sequence[str] | None = None,
 ) -> list[SampleItem]:
-    """Load `v2` or `v2` samples JSON and normalize into strictly keyed `SampleItem` records."""
+    """Load flat or nested samples JSON and normalize into strictly keyed ``SampleItem`` records."""
     records, _ = _load_sample_records_and_slots(
         path,
         run_label=run_label,
@@ -689,28 +674,6 @@ def exact_mcnemar_pvalue(n10: int, n01: int) -> float:
     return float(min(1.0, 2.0 * tail_prob))
 
 
-def bootstrap_mean_ci(values: Sequence[float], *, n_boot: int = DEFAULT_N_BOOT, seed: int = DEFAULT_SEED) -> list[float]:
-    """Deterministic percentile 95% bootstrap confidence interval matching repo `v2` convention."""
-    n = len(values)
-    if n == 0:
-        raise ValueError("cannot compute bootstrap CI on empty outcomes")
-    vals = [float(v) for v in values]
-    if n == 1 or n_boot <= 0:
-        return [vals[0], vals[0]]
-    rng = random.Random(seed)
-    means: list[float] = []
-    inv_n = 1.0 / float(n)
-    for _ in range(n_boot):
-        s = 0.0
-        for _ in range(n):
-            s += vals[rng.randrange(n)]
-        means.append(s * inv_n)
-    means.sort()
-    lo_idx = max(0, min(n_boot - 1, int(round(0.025 * (n_boot - 1)))))
-    hi_idx = max(0, min(n_boot - 1, int(round(0.975 * (n_boot - 1)))))
-    return [float(means[lo_idx]), float(means[hi_idx])]
-
-
 def _bootstrap_cell_cis(
     exacts: Sequence[float],
     groundeds: Sequence[float],
@@ -991,7 +954,7 @@ def run_blind_judge(
                 return base_runner(*args, **kwargs)
 
         if backend == "http":
-            key = resolve_api_key(api_key)
+            key = resolve_api_key(api_key, api_url=api_url)
             limiter = RpmRateLimiter(max_rpm, clock_fn=clock_fn, sleep_fn=sleep_fn)
         for start in range(0, len(pooled_queue), batch_size):
             batch = pooled_queue[start : start + batch_size]
@@ -1123,7 +1086,7 @@ def run_blind_judge(
                     )
 
         task_contrasts: dict[str, Any] = {}
-        # Group by encoder prefix (handles both flat v2 cells and v2 `mode/enc/cell` + sibling `mode/blind_mean`).
+        # Group by encoder prefix (handles both flat cells and nested `mode/enc/cell` + sibling `mode/blind_mean`).
         by_prefix: dict[str, dict[str, dict[str, dict[str, Any]]]] = defaultdict(dict)
         for c_name, id_map in cell_maps.items():
             by_prefix[_cell_group_prefix(c_name)][c_name] = id_map

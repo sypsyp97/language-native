@@ -1,4 +1,4 @@
-"""Published unit-weighted (1:1:1 by default) per-step training objective for the orthogonal-split head."""
+"""Published unit-weighted (1:1:1 by default) per-step training objective for the orthogonal decomposition head."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ PUBLISHED_STEP_CONFIG: dict[str, Any] = {
     "recipe": "unit_weighted",
     "subspace_mode": "ortho",
     "shared_frac": 0.5,
-    "eta_target": 0.5,
     "delta": 0.05,
     "k_neg": 0,
     "ot_iters": 15,
@@ -53,9 +52,7 @@ def compute_step_losses(
         raise ValueError(f"unit_weighted objective requires subspace_mode='ortho', got {head.config.subspace_mode!r}")
 
     q_frame = head.orthogonal_matrix()
-    assert q_frame is not None
-    h_eff = head.apply_output_residual(h_student, frame=q_frame)
-    h_s, _ = head.split_tokens(h_eff, frame=q_frame)
+    h_s, _ = head.split_tokens(h_student, frame=q_frame)
     z_ref = head.project_shared(h_s)
 
     if y_tok is None:
@@ -66,7 +63,7 @@ def compute_step_losses(
         eff_paired = paired_mask
 
     loss_total, metrics = compute_unit_weighted_objective(
-        h_eff,
+        h_student,
         h_teacher,
         q_frame,
         z_ref,

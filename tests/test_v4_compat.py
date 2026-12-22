@@ -12,37 +12,33 @@ import torch
 from language_native.core import compute_unit_weighted_objective
 
 ROOT = Path(__file__).resolve().parents[1]
-# Captured module exports and argparse option strings from d55dfc2.
+# Public exports and required command-line options.
 API = json.loads((ROOT / "tests/data/v3_api.json").read_text())
 
 
 def test_runtime_requirements():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert project["requires-python"] == ">=3.11"
-    allowed = {
-        "torch",
-        "transformers",
-        "safetensors",
-        "numpy",
-        "scipy",
-        "pillow",
-        "einops",
-        "open-clip-torch",
+    assert sorted(project["dependencies"]) == sorted([
+        "torch>=2.7.0", "transformers>=5.0.0", "safetensors>=0.4.5", "numpy>=1.26.0",
+        "scipy>=1.13.0", "pillow>=10.0.0", "einops>=0.8.0", "open-clip-torch>=3.0.0",
+        "timm>=1.0.0", "huggingface-hub>=0.28.0",
+    ])
+    assert project["optional-dependencies"] == {
+        "reverse": ["diffusers>=0.32.0", "accelerate>=1.0.0"],
+        "dev": ["pytest>=8.0.0", "ruff>=0.8.0"],
     }
-    for spec in project["dependencies"]:
-        name = re.match(r"[\w.-]+", spec.strip()).group()
-        assert re.sub(r"[-_.]+", "-", name.lower()) in allowed
 
 
 @pytest.mark.parametrize("module,names", API["exports"].items())
-def test_v3_exports(module, names):
+def test_release_exports(module, names):
     public = importlib.import_module(module)
-    assert set(names) <= set(public.__all__)
+    assert set(names) == set(public.__all__)
     assert all(hasattr(public, name) for name in names)
 
 
 @pytest.mark.parametrize("script,flags", API["flags"].items())
-def test_v3_options(script, flags, monkeypatch):
+def test_release_options(script, flags, monkeypatch):
     class Parsed(Exception):
         pass
 
@@ -56,7 +52,7 @@ def test_v3_options(script, flags, monkeypatch):
         main()
 
 
-def test_v3_errors(capsys):
+def test_release_errors(capsys):
     judge = runpy.run_path(str(ROOT / "scripts/eval_blind_judge.py"))["main"]
     with pytest.raises(ValueError) as err:
         judge(["--out-dir", "."])
@@ -73,10 +69,18 @@ def test_v3_errors(capsys):
 
 
 def test_private_strings():
-    paths = [ROOT / "README.md"]
-    for folder in ("src", "scripts"):
+    paths = [ROOT / "README.md", ROOT / "pyproject.toml"]
+    for folder in ("src", "scripts", "examples", "tests"):
         paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
-    forbidden = re.compile(r"/Users/|/home/|slurm|sbatch", re.IGNORECASE)
+    roots = ("Users", "home", "scratch", "pfs", "mnt", "hnvme", "gpfs", "lustre", "cluster", "work")
+    clusters = ("slu" + "rm", "sba" + "tch", "leo" + "nardo", "hel" + "ma", "isla" + "nublar",
+                "lu" + "mi", "o" + "ci", "oracle-" + "login", "nhr-" + "fau", "al" + "ex", "woo" + "dy")
+    forbidden = re.compile(
+        r"/(?:" + "|".join(roots) + r")/|(?:^|[^a-z0-9])(?:" + "|".join(clusters) + r")(?![a-z0-9])"
+        r"|co[- ]?authored[- ]by\s*:|(?:generated|written|created|assisted)\s+(?:by|with)\s+(?:an?\s+)?"
+        r"(?:ai\b|chatgpt|openai|claude|codex|copilot|gemini|devin)|\bai[- ]generated\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
     email = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
     allowed = {
         address.rstrip(".").casefold()
@@ -84,7 +88,12 @@ def test_private_strings():
         for address in email.findall((ROOT / name).read_text())
     }
     for path in paths:
-        text = path.read_text()
+        if path.suffix == ".safetensors":
+            with path.open("rb") as stream:
+                size = int.from_bytes(stream.read(8), "little")
+                text = stream.read(size).decode()
+        else:
+            text = path.read_text()
         assert not forbidden.search(text), path.relative_to(ROOT)
         for match in email.findall(text):
             address = match.rstrip(".").casefold()

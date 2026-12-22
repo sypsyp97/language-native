@@ -242,3 +242,18 @@ def test_pmi_scoring_rejects_nonfinite_logits_even_for_unlisted_tokens(nonfinite
 def test_pmi_scoring_rejects_invalid_logit_shapes_and_option_ids(cond_shape, blind_shape, option_ids):
     with pytest.raises(ValueError):
         score_pmi_mcq(torch.zeros(cond_shape), torch.zeros(blind_shape), option_ids)
+
+
+def test_hybrid_split_excludes_both_endpoints():
+    from types import SimpleNamespace
+    from language_native.splicing.gated_deltanet import inspect_hybrid_compatibility
+
+    config = SimpleNamespace(layer_types=["linear_attention", "full_attention"])
+    text = SimpleNamespace(config=config, layers=[object(), object()], embed_tokens=object(),
+                           norm=object(), rotary_emb=object())
+    model = SimpleNamespace(model=text, lm_head=object())
+    assert inspect_hybrid_compatibility(model, 1).compatible
+    for boundary in (0, len(text.layers)):
+        report = inspect_hybrid_compatibility(model, boundary)
+        assert not report.compatible
+        assert any("split_layer" in reason for reason in report.reasons)

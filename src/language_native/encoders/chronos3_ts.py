@@ -256,6 +256,84 @@ class SplitChronos3Adapter(nn.Module):
         h_s, h_p = self.split_tokens(h_full)
         return h_full, h_s, h_p
 
+    def forward_student_and_teacher(
+        self,
+        context: Tensor,
+        context_mask: Tensor | None = None,
+        *,
+        text: Any = None,
+        **kwargs: Any,
+    ) -> tuple[Tensor, Tensor]:
+        """Compute matched ``(h_student, h_teacher)`` hidden states (strict ``text=None``).
+
+        When ``unfreeze_top_k == 0`` or no teacher snapshot was kept, returns ``(h_full, h_full.detach())``.
+        When top blocks are unfrozen with ``keep_teacher_copy=True``, captures the frozen lower-block
+        input to the unfrozen tail and runs the frozen teacher snapshot on that identical activation.
+        """
+        _assert_no_text_input(text)
+        blocks, final_ln = self._resolve_encoder_blocks()
+        if (
+            self.unfreeze_top_k == 0
+            or self.teacher_top_blocks is None
+            or blocks is None
+        ):
+            h_full, _, _ = self.encode(context, context_mask=context_mask, text=None, **kwargs)
+            return h_full, h_full.detach()
+
+        split_idx = len(blocks) - self.unfreeze_top_k
+        captured: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+
+        def _make_hook(offset: int):
+            def _capture_pre_hook(_mod: nn.Module, args: tuple[Any, ...], kw: dict[str, Any]) -> None:
+                captured[offset] = (
+                    tuple(a.detach() if isinstance(a, Tensor) else a for a in args),
+                    {k: (v.detach() if isinstance(v, Tensor) else v) for k, v in kw.items()},
+                )
+
+            return _capture_pre_hook
+
+        handles = [
+            blocks[split_idx + i].register_forward_pre_hook(_make_hook(i), with_kwargs=True)
+            for i in range(self.unfreeze_top_k)
+        ]
+        try:
+            h_student, _, _ = self.encode(context, context_mask=context_mask, text=None, **kwargs)
+        finally:
+            for handle in handles:
+                handle.remove()
+
+        if 0 not in captured:
+            raise RuntimeError(f"Failed to capture frozen stem activation at block {split_idx}")
+
+        def _extract_hidden_and_key(
+            args: tuple[Any, ...], kw: dict[str, Any]
+        ) -> tuple[Tensor, str | None]:
+            if args and isinstance(args[0], Tensor):
+                return args[0], None
+            for cand in ("hidden_states", "x", "inputs", "input"):
+                if cand in kw and isinstance(kw[cand], Tensor):
+                    return kw[cand], cand
+            raise RuntimeError(
+                f"Block at offset 0 received neither positional Tensor nor recognized keyword hidden tensor (kwargs={sorted(kw)})"
+            )
+
+        with torch.no_grad():
+            h_t, _ = _extract_hidden_and_key(*captured[0])
+            for i, blk in enumerate(self.teacher_top_blocks):
+                layer_args, layer_kw = captured.get(i, captured[0])
+                if layer_args and isinstance(layer_args[0], Tensor):
+                    out = blk(h_t, *layer_args[1:], **layer_kw)
+                else:
+                    _, h_key = _extract_hidden_and_key(layer_args, layer_kw)
+                    assert h_key is not None
+                    call_kw = dict(layer_kw)
+                    call_kw[h_key] = h_t
+                    out = blk(*layer_args, **call_kw)
+                h_t = out[0] if isinstance(out, tuple) else out
+            if self.teacher_final_ln is not None:
+                h_t = self.teacher_final_ln(h_t)
+        return h_student, h_t.detach()
+
     @torch.inference_mode()
     def forecast(
         self,

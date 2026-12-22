@@ -13,13 +13,22 @@ def compute_delta_vis_metrics(
     blind_scores: Mapping[str, float],
     *,
     baseline_matched_scores: Mapping[str, float] | None = None,
+    baseline_blind_scores: Mapping[str, float] | None = None,
 ) -> dict[str, float | dict[str, float]]:
     """Compute VisMean, BlindMean, net visual grounding Delta_vis = VisMean - BlindMean, and visual share.
+
+    Matches Appendix F of arXiv:2612.02712v4:
+    ``true_visual_share = (Delta_vis_t - Delta_vis_0) / (VisMean_t - VisMean_0)`` when
+    ``VisMean_t - VisMean_0 > 1e-12`` (and ``0.0`` when overall visual performance does not
+    improve over baseline), where ``Delta_vis_0 = baseline_vis_mean - baseline_blind_mean``
+    when ``baseline_blind_scores`` is supplied (default ``0.0`` when omitted).
 
     Each score mapping maps benchmark name -> accuracy in percentage points (0..100) or [0, 1].
     """
     if not matched_scores:
         raise ValueError("matched_scores must be non-empty")
+    if baseline_blind_scores is not None and baseline_matched_scores is None:
+        raise ValueError("baseline_blind_scores requires baseline_matched_scores")
     keys = sorted(matched_scores.keys())
     if set(blind_scores.keys()) != set(keys):
         raise ValueError(
@@ -55,7 +64,19 @@ def compute_delta_vis_metrics(
         if any(not math.isfinite(v) for v in base_vals):
             raise ValueError("baseline_matched_scores contains non-finite values")
         base_mean = sum(base_vals) / float(len(base_vals))
+        baseline_delta_vis = 0.0
+        if baseline_blind_scores is not None:
+            if set(baseline_blind_scores.keys()) != set(keys):
+                raise ValueError("baseline_blind_scores keys must match matched_scores keys")
+            base_blind_vals = [float(baseline_blind_scores[k]) for k in keys]
+            if any(not math.isfinite(v) for v in base_blind_vals):
+                raise ValueError("baseline_blind_scores contains non-finite values")
+            base_blind_mean = sum(base_blind_vals) / float(len(base_blind_vals))
+            baseline_delta_vis = base_mean - base_blind_mean
         total_gain = vis_mean - base_mean
+        net_visual_gain = delta_vis - baseline_delta_vis
+        out["baseline_delta_vis"] = baseline_delta_vis
         out["total_gain_over_baseline"] = total_gain
-        out["true_visual_share"] = float(delta_vis / total_gain) if total_gain > 1e-12 else 0.0
+        out["total_improvement_over_baseline"] = total_gain
+        out["true_visual_share"] = float(net_visual_gain / total_gain) if total_gain > 1e-12 else 0.0
     return out

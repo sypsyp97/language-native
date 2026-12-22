@@ -1,4 +1,4 @@
-"""Intrinsic tangent-space Manifold Similarity Analysis (MSA v2) in fp32/fp64."""
+"""Intrinsic tangent-space Metric Similarity Analysis (MSA) in fp32/fp64."""
 
 from __future__ import annotations
 

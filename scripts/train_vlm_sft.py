@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-GPU LoRA + mid-layer connector VLM SFT launcher."""
+"""Multi-GPU L=0 LoRA + MLP connector VLM SFT launcher (K2-Horizon-3.7B)."""
 
 from __future__ import annotations
 

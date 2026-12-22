@@ -290,3 +290,29 @@ def test_cache_isolated_by_model_and_backend(judge):
     judge.run("--backend", "http")
     judge.run("--backend", "devin")
     assert len(judge.requests) == 1 and len(judge.calls) == 2
+
+
+def test_environment_key_precedence_and_modalities(monkeypatch):
+    module = runpy.run_path(str(ROOT / "scripts/eval_blind_judge.py"))
+    assert not {"FALLBACK_MODEL", "_canonical_v2_item_id", "bootstrap_mean_ci"}.intersection(module)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected subprocess"))
+    resolve = module["resolve_api_key"]
+    monkeypatch.setenv("BLABLADOR_API_KEY", " primary ")
+    monkeypatch.setenv("OPENAI_API_KEY", "secondary")
+    assert resolve("explicit") == "explicit"
+    assert resolve() == "primary"
+    url = "https://api.openai.com/v1/chat/completions"
+    assert resolve(api_url=url) == "secondary"
+    monkeypatch.delenv("BLABLADOR_API_KEY")
+    with pytest.raises(RuntimeError, match="BLABLADOR_API_KEY"):
+        resolve()
+    assert resolve(api_url=url) == "secondary"
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.setenv("BLABLADOR_API_KEY", "fallback")
+    assert resolve(api_url=url) == "fallback"
+    monkeypatch.delenv("BLABLADOR_API_KEY")
+    with pytest.raises(RuntimeError):
+        resolve()
+    for task, expected in [("POPE", "vision"), ("Clotho", "audio"), ("MVBench", "video"),
+                           ("NSD", "fmri"), ("M4_daily", "timeseries")]:
+        assert module["infer_modality"](task) == expected

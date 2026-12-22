@@ -1,4 +1,4 @@
-"""Hybrid Muon and AdamW optimizer builders for Alignable Pretraining."""
+"""Hybrid NorMuon / Muon and AdamW optimizer builders and WSD schedule for Language-Native alignment."""
 
 from __future__ import annotations
 
@@ -50,10 +50,12 @@ __all__ = [
     "MUON_VARIANTS",
     "OPTIMIZER_CHOICES",
     "POLAR_METHODS",
+    "build_ln_alignment_optimizer",
     "build_optimizer",
     "excluded_muon_param_ids",
     "muon_rms_scale",
     "split_scoped_param_group",
+    "wsd_lr_multiplier",
     "zeropower_via_newtonschulz5",
     "zeropower_via_polar_express5",
 ]
@@ -571,3 +573,132 @@ def build_optimizer(
         betas=betas,
         eps=float(eps),
     )
+
+
+def build_ln_alignment_optimizer(
+    head: nn.Module,
+    backbone_params: Iterable[Tensor] | None = None,
+    *,
+    proj_lr: float = 1e-3,
+    ortho_lr: float = 1e-3,
+    backbone_lr: float = 1e-4,
+    weight_decay: float = 0.01,
+    muon_momentum: float = 0.95,
+    normuon_beta2: float = 0.95,
+) -> HybridMuon:
+    """Build the published Language-Native alignment optimizer (Appendix B).
+
+    Applies NorMuon with 5-step Polar Express and cautious weight decay (``weight_decay``)
+    to 2D shared-projection weights, AdamW with zero weight decay to the orthogonal rotation
+    generator ``A`` and projector bias, and AdamW (``backbone_lr``) to optional unfrozen
+    encoder blocks.
+    """
+    for name, val in (("proj_lr", proj_lr), ("ortho_lr", ortho_lr), ("backbone_lr", backbone_lr)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or val <= 0.0:
+            raise ValueError(f"{name} must be finite > 0, got {val!r}")
+    if isinstance(weight_decay, bool) or not isinstance(weight_decay, (int, float)) or not math.isfinite(float(weight_decay)) or weight_decay < 0.0:
+        raise ValueError(f"weight_decay must be finite >= 0, got {weight_decay!r}")
+
+    ortho_params: list[Tensor] = []
+    proj_2d: list[Tensor] = []
+    head_rest: list[Tensor] = []
+    seen: set[int] = set()
+    for pname, param in head.named_parameters():
+        if not param.requires_grad or id(param) in seen:
+            continue
+        seen.add(id(param))
+        if "ortho_frame" in pname:
+            ortho_params.append(param)
+        elif param.ndim == 2:
+            proj_2d.append(param)
+        else:
+            head_rest.append(param)
+
+    groups: list[dict[str, Any]] = []
+    if proj_2d:
+        groups.append(
+            {
+                "params": proj_2d,
+                "lr": float(proj_lr),
+                "weight_decay": float(weight_decay),
+                "use_muon": True,
+                "cautious_wd": True,
+            }
+        )
+    if ortho_params:
+        groups.append(
+            {
+                "params": ortho_params,
+                "lr": float(ortho_lr),
+                "weight_decay": 0.0,
+                "use_muon": False,
+                "cautious_wd": False,
+            }
+        )
+    if head_rest:
+        groups.append(
+            {
+                "params": head_rest,
+                "lr": float(proj_lr),
+                "weight_decay": 0.0,
+                "use_muon": False,
+                "cautious_wd": False,
+            }
+        )
+    if backbone_params is not None:
+        bb = [p for p in backbone_params if isinstance(p, Tensor) and p.requires_grad and id(p) not in seen]
+        if bb:
+            groups.append(
+                {
+                    "params": bb,
+                    "lr": float(backbone_lr),
+                    "weight_decay": float(weight_decay),
+                    "use_muon": False,
+                    "cautious_wd": False,
+                }
+            )
+    if not groups:
+        raise ValueError("build_ln_alignment_optimizer received no trainable parameters")
+
+    return HybridMuon(
+        groups,
+        lr=float(proj_lr),
+        weight_decay=float(weight_decay),
+        muon_momentum=float(muon_momentum),
+        ns_steps=5,
+        polar_method="polar_express",
+        muon_variant="normuon",
+        normuon_beta2=float(normuon_beta2),
+        cautious_wd=False,
+    )
+
+
+def wsd_lr_multiplier(
+    step: int,
+    total_steps: int,
+    *,
+    warmup_frac: float = 0.03,
+    decay_frac: float = 0.2,
+    min_lr_ratio: float = 0.05,
+) -> float:
+    """Warmup-Stable-Decay learning-rate multiplier (Appendix B, minimum ratio 0.05)."""
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        raise ValueError(f"step must be int >= 0, got {step!r}")
+    if isinstance(total_steps, bool) or not isinstance(total_steps, int) or total_steps < 1:
+        raise ValueError(f"total_steps must be int >= 1, got {total_steps!r}")
+    if not (0.0 <= warmup_frac <= 1.0 and 0.0 <= decay_frac <= 1.0 and warmup_frac + decay_frac <= 1.0 + 1e-12):
+        raise ValueError(f"invalid warmup_frac={warmup_frac}, decay_frac={decay_frac}")
+    if not (0.0 <= min_lr_ratio <= 1.0):
+        raise ValueError(f"min_lr_ratio must be in [0, 1], got {min_lr_ratio!r}")
+
+    clamped = min(step, total_steps)
+    warmup_steps = int(round(total_steps * warmup_frac))
+    decay_steps = int(round(total_steps * decay_frac))
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+
+    if warmup_steps > 0 and clamped < warmup_steps:
+        return float((clamped + 1) / warmup_steps)
+    if decay_steps > 0 and clamped >= decay_start:
+        progress = min(1.0, float(clamped - decay_start) / float(max(1, total_steps - decay_start)))
+        return float(1.0 - progress * (1.0 - min_lr_ratio))
+    return 1.0

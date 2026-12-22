@@ -59,6 +59,11 @@ def main(argv: list[str] | None = None) -> int:
     tokens = t_sd["tokens"].float()
 
     if args.generator == "zimage":
+        if args.route == "r2_splice":
+            parser.error(
+                "CLI --generator zimage --route r2_splice requires a loaded Qwen3-4B text encoder; call "
+                "language_native.reverse.zimage_turbo.transport_zimage_route2_splice directly from Python."
+            )
         bridge = LinearBridge(b_sd["weight"], b_sd["bias"])
         cond = transport_to_diffusion_conditioning(tokens, bridge, target_norm=args.target_norm)
     else:

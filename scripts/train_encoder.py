@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
+from language_native.core.optimizers import build_ln_alignment_optimizer, wsd_lr_multiplier
 from language_native.core.orthogonal_split import EtaForcingConfig, EtaForcingHead, resolve_shared_dim
 from language_native.core.step_objective import PUBLISHED_STEP_CONFIG, compute_step_losses
 from language_native.core.utils import atomic_write_json
@@ -62,6 +63,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optimizer updates (>= 0). With 0 the objective is evaluated once and the head is not updated.",
     )
     p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument(
+        "--optimizer",
+        choices=("adamw", "normuon"),
+        default="adamw",
+        help="Optimizer for head updates: 'adamw' (default, matches v3/v4 regression fixtures) or "
+        "'normuon' (NorMuon + 5-step Polar Express on shared_proj.weight and AdamW wd=0 on ortho_frame.A).",
+    )
+    p.add_argument(
+        "--schedule",
+        choices=("constant", "wsd"),
+        default="constant",
+        help="Learning-rate schedule: 'constant' (default, matches v3/v4 regression fixtures) or "
+        "'wsd' (Warmup-Stable-Decay via wsd_lr_multiplier).",
+    )
     p.add_argument("--delta", type=float, default=float(PUBLISHED_STEP_CONFIG["delta"]))
     p.add_argument(
         "--loss-weights",
@@ -140,11 +155,19 @@ def main(argv: list[str] | None = None) -> int:
             feature_dim=enc_dim,
             shared_dim=shared_dim,
             text_dim=txt_dim,
-            eta_target=float(cfg["eta_target"]),
             subspace_mode=cfg["subspace_mode"],
         )
     )
-    opt = torch.optim.AdamW(head.parameters(), lr=float(args.lr), weight_decay=0.01)
+    if args.optimizer == "normuon":
+        opt = build_ln_alignment_optimizer(
+            head,
+            proj_lr=float(args.lr),
+            ortho_lr=float(args.lr),
+            weight_decay=0.01,
+        )
+    else:
+        opt = torch.optim.AdamW(head.parameters(), lr=float(args.lr), weight_decay=0.01)
+    base_lrs = [float(group["lr"]) for group in opt.param_groups]
     n_updates = int(args.steps)
     for step in range(max(n_updates, 1)):
         losses = compute_step_losses(
@@ -163,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
         if not bool(torch.isfinite(losses["loss_total"])):
             raise FloatingPointError(f"non-finite loss_total at step {step}")
         if step < n_updates:
+            if args.schedule == "wsd":
+                mult = wsd_lr_multiplier(step, n_updates)
+                for group, base_lr in zip(opt.param_groups, base_lrs, strict=True):
+                    group["lr"] = base_lr * mult
             opt.zero_grad(set_to_none=True)
             losses["loss_total"].backward()
             opt.step()
@@ -179,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
             args.summary_json,
             {
                 **cfg,
+                "optimizer": str(args.optimizer),
+                "schedule": str(args.schedule),
                 "shared_frac": shared_frac,
                 "loss_weights": list(loss_weights),
                 "delta": float(args.delta),

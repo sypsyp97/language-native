@@ -205,7 +205,10 @@ def test_fit_text_bridge_writes_weights_that_predict_held_out_pairs(tmp_path, af
     learned = load_file(bridge)
     assert set(learned) == {"weight", "bias"}
     torch.testing.assert_close(held_out @ learned["weight"] + learned["bias"], expected, atol=0.03, rtol=0.003)
-    assert read_summary(summary)["num_pairs"] == len(src)
+    report = read_summary(summary)
+    assert report["num_pairs"] == len(src)
+    assert {"best_ridge_rel", "val_cos", "cov_rel_err", "train_r2"} <= report["bridge_fit"].keys()
+    assert {"r1", "r5", "r10", "centered_cos"} <= report["metrics"].keys()
 
 
 def test_eval_zero_pair_forward_scores_a_known_bridge(tmp_path, affine_pairs):
@@ -253,7 +256,6 @@ def test_train_encoder_writes_a_loadable_published_head(tmp_path, steps):
         feature_dim=enc_dim,
         shared_dim=resolve_shared_dim(enc_dim, shared_frac=config["shared_frac"]),
         text_dim=text_dim,
-        eta_target=config["eta_target"],
         subspace_mode=config["subspace_mode"],
     )
     with torch.random.fork_rng(devices=[]):

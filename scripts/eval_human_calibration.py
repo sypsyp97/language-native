@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""stage Double-Blind Human Evaluation Packet Exporter & Three-Family Judge Calibration Scorer.
+"""Double-Blind Human Evaluation Packet Exporter & Dual-Judge Calibration Scorer.
 
 Pure stdlib CLI with two subcommands:
   - export: builds strictly blind human-evaluation packets (JSON + CSV) and a sealed answer key
     from audited non-sel blind-judge item JSONLs across modalities.
   - score: validates completed single- or multi-rater human forms against the sealed key and
-    computes BW vs SH Wilson 95% CIs, exact paired McNemar / Fisher p-values, Human vs 3-family
-    LLM judge calibration (QWK, Cohen's kappa, exact agreement, Spearman rho, direction-flip
-    audit), and multi-rater Fleiss' kappa & pairwise QWK.
+    computes BW vs SH Wilson 95% CIs, exact paired McNemar / Fisher p-values, Human vs dual
+    LLM judge calibration (QWK, Cohen's kappa, exact agreement, Spearman rho, FN/FP at >=1,
+    direction-flip audit), per-rater and median calibration, and multi-rater Fleiss' kappa,
+    Krippendorff's alpha (ordinal / nominal / >=1), and pairwise QWK.
 """
 
 from __future__ import annotations
@@ -30,8 +31,8 @@ from typing import Any, Sequence
 
 JUDGE_FAMILIES: tuple[str, ...] = ("glm", "deepseek")
 VALID_SCORES: tuple[int, ...] = (0, 1, 2)
-BW_CELL_ALIASES: frozenset[str] = frozenset({"bures_wasserstein", "bw", "matched"})
-SH_CELL_ALIASES: frozenset[str] = frozenset({"shuffled", "shuffled_bw", "sh"})
+BW_CELL_ALIASES: frozenset[str] = frozenset({"bures_wasserstein", "bw", "matched", "aligned"})
+SH_CELL_ALIASES: frozenset[str] = frozenset({"shuffled", "shuffled_bw", "sh", "mismatched"})
 BLIND_CSV_COLUMNS: tuple[str, ...] = (
     "blind_id",
     "domain_label",
@@ -41,9 +42,9 @@ BLIND_CSV_COLUMNS: tuple[str, ...] = (
     "notes",
 )
 SCORING_RUBRIC: dict[str, str] = {
-    "0": "Unrelated or hallucinated; does not match the reference captions.",
-    "1": "Partially grounded; captures a coarse concept or related element with notable errors or omissions.",
-    "2": "Accurately grounded; clearly matches the main subject, action, or scene in the reference captions.",
+    "0": "Unrelated, largely hallucinated, generic filler that ignores the media, refusal, or empty.",
+    "1": "Partially grounded (captures a real core element or gist, but misses key details or adds minor unverified claims).",
+    "2": "Accurate semantic match to key objects, actions, sounds, or counts in the references without major hallucination.",
 }
 WILSON_Z_95: float = 1.959963984540054
 
@@ -54,6 +55,9 @@ _DOMAIN_LABEL_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "bures",
     "wasserstein",
     "shuffled",
+    "mismatched",
+    "matched",
+    "aligned",
     "ov2",
     "dinov3",
     "d3l",
@@ -62,12 +66,24 @@ _DOMAIN_LABEL_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "qwen",
     "llama",
     "olmo",
+    "smollm",
+    "flung",
+    "llada",
+    "inkling",
+    "chronos",
+    "k2",
+    "radiov3",
+    "tipsv2",
+    "siglip",
+    "pe_spatial",
+    "zimage",
+    "flux",
     "284b",
     "27b",
     "nsd",
     "subj05",
 )
-_DOMAIN_LABEL_FORBIDDEN_WORDS_RE = re.compile(r"\b(?:bw|sh)\b", re.IGNORECASE)
+_DOMAIN_LABEL_FORBIDDEN_WORDS_RE = re.compile(r"(?:^|[^a-z0-9])(?:bw|sh)(?:$|[^a-z0-9])", re.IGNORECASE)
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -232,66 +248,7 @@ def _normalize_condition(
     return None
 
 
-def default_evidence_root() -> Path:
-    return Path("artifacts")
-
-
-def default_strata_config(evidence_root: Path | None = None) -> list[dict[str, Any]]:
-    """Built-in audited non-sel strata spanning Vision, Frontier, Audio, Video, and fMRI."""
-    root = Path(evidence_root) if evidence_root is not None else default_evidence_root()
-    return [
-        {
-            "stratum": "vision_ov2l_q35_27b",
-            "arm": "ov2l_l13_q35_27b",
-            "domain_label": "Image Caption",
-            "judge_files": {
-                "glm": str(root / "runs/vision_ov2l_q35_27b/glm/blind_judge_items.jsonl"),
-                "deepseek": str(root / "runs/vision_ov2l_q35_27b/deepseek/blind_judge_items.jsonl"),
-            },
-        },
-        {
-            "stratum": "vision_d3l_q35_27b",
-            "arm": "d3l_l13_q35_27b",
-            "domain_label": "Image Caption",
-            "judge_files": {
-                "glm": str(root / "runs/vision_d3l_q35_27b/glm/blind_judge_items.jsonl"),
-                "deepseek": str(root / "runs/vision_d3l_q35_27b/deepseek/blind_judge_items.jsonl"),
-            },
-        },
-        {
-            "stratum": "audio_dasheng_q35_27b",
-            "arm": "dasheng_06b_l13_q35_27b",
-            "domain_label": "Audio Caption",
-            "judge_files": {
-                "glm": str(root / "runs/audio_dasheng_q35_27b/glm/blind_judge_items.jsonl"),
-                "deepseek": str(root / "runs/audio_dasheng_q35_27b/deepseek/blind_judge_items.jsonl"),
-            },
-        },
-        {
-            "stratum": "video_vjepa21_q35_27b",
-            "arm": "vjepa21_l13_q35_27b",
-            "domain_label": "Video Caption",
-            "judge_files": {
-                "glm": str(root / "runs/video_vjepa21_q35_27b/glm/blind_judge_items.jsonl"),
-                "deepseek": str(root / "runs/video_vjepa21_q35_27b/deepseek/blind_judge_items.jsonl"),
-            },
-        },
-        {
-            "stratum": "fmri_nsd_subj05_jepa_q35_27b",
-            "arm": "nsd_subj05_jepa_q35_27b",
-            "domain_label": "fMRI Caption",
-            "judge_files": {
-                "glm": str(root / "runs/fmri_nsd_subj05_jepa_q35_27b/glm/blind_judge_items.jsonl"),
-                "deepseek": str(root / "runs/fmri_nsd_subj05_jepa_q35_27b/deepseek/blind_judge_items.jsonl"),
-            },
-        },
-    ]
-
-
-
-def _load_strata_config(strata_json: Path | None, evidence_root: Path | None) -> list[dict[str, Any]]:
-    if strata_json is None:
-        return default_strata_config(evidence_root)
+def _load_strata_config(strata_json: Path) -> list[dict[str, Any]]:
     raw = load_strict_json(strata_json)
     _check_no_sel_split(raw, context=str(strata_json))
     if isinstance(raw, dict):
@@ -534,13 +491,14 @@ def _load_stratum_pool(
 def export_human_eval_packet(
     *,
     out_dir: Path,
-    strata_json: Path | None = None,
-    evidence_root: Path | None = None,
+    strata_json: Path,
     n_total: int | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Export strictly blind human-evaluation packet (JSON + CSV) and sealed answer key."""
-    strata = _load_strata_config(strata_json, evidence_root)
+    if strata_json is None:
+        raise ValueError("--strata-json is required to specify strata and judge item files")
+    strata = _load_strata_config(Path(strata_json))
     seen_strata: set[str] = set()
     for spec in strata:
         sname = str(spec.get("stratum", "")).strip()
@@ -812,6 +770,68 @@ def cohen_kappa_ordinal(s1: Sequence[int], s2: Sequence[int], weight: str = "qua
         kappa = float(1.0 - (obs_dis / exp_dis))
     exact_agree = float(sum(cm[i][i] for i in range(3))) / float(n)
     return {"n": int(n), "kappa": kappa, "exact_agree": float(exact_agree), "cm": cm}
+
+
+def krippendorff_alpha(
+    ratings: Sequence[Sequence[int]],
+    metric: str = "ordinal",
+) -> float | None:
+    """Exact Krippendorff's alpha (ordinal or nominal) over complete ``(M raters, N items)`` ratings.
+
+    Matches the paper's three-rater calibration protocol (Appendix C). Returns ``None`` when
+    expected disagreement ``D_e`` is zero (e.g., all ratings identical across all items).
+    """
+    if metric not in ("ordinal", "nominal"):
+        raise ValueError(f"metric must be 'ordinal' or 'nominal', got {metric!r}")
+    m = len(ratings)
+    if m < 2:
+        raise ValueError(f"Krippendorff's alpha requires >= 2 raters, got {m}")
+    n_items = len(ratings[0])
+    if n_items == 0:
+        return None
+    for r_idx, row in enumerate(ratings):
+        if len(row) != n_items:
+            raise ValueError(f"inconsistent item count for rater {r_idx}: {len(row)} != {n_items}")
+
+    values = sorted({int(v) for row in ratings for v in row})
+    k = len(values)
+    if k <= 1:
+        return None
+    val_to_idx = {v: i for i, v in enumerate(values)}
+    c = [[0.0] * k for _ in range(k)]
+    scale = 1.0 / float(m - 1)
+    for item_idx in range(n_items):
+        col = [val_to_idx[int(ratings[r][item_idx])] for r in range(m)]
+        for i in range(m):
+            ci = col[i]
+            for j in range(m):
+                if i != j:
+                    c[ci][col[j]] += scale
+
+    n_v = [sum(row) for row in c]
+    n_tot = sum(n_v)
+    if n_tot <= 1.0:
+        return None
+
+    d = [[0.0] * k for _ in range(k)]
+    if metric == "nominal":
+        for g in range(k):
+            for h in range(k):
+                if g != h:
+                    d[g][h] = 1.0
+    else:
+        for g in range(k):
+            for h in range(k):
+                if g != h:
+                    lo, hi = (g, h) if g < h else (h, g)
+                    span = sum(n_v[lo : hi + 1]) - 0.5 * (n_v[lo] + n_v[hi])
+                    d[g][h] = span * span
+
+    do = sum(c[g][h] * d[g][h] for g in range(k) for h in range(k))
+    de = sum(n_v[g] * n_v[h] * d[g][h] for g in range(k) for h in range(k)) / (n_tot - 1.0)
+    if de <= 1e-12:
+        return None
+    return float(1.0 - do / de)
 
 
 def fleiss_kappa(ratings_by_item: Sequence[Sequence[int]], categories: Sequence[int]) -> dict[str, Any]:
@@ -1128,6 +1148,8 @@ def _compute_human_vs_judge(
     k_ge1 = cohen_kappa_binary([int(x >= 1) for x in h_scores], [int(x >= 1) for x in j_scores])
     k_eq2 = cohen_kappa_binary([int(x == 2) for x in h_scores], [int(x == 2) for x in j_scores])
     rho = spearman_rho(h_scores, j_scores)
+    fn_ge1_count = sum(1 for h, j in zip(h_scores, j_scores) if h >= 1 and j == 0)
+    fp_ge1_count = sum(1 for h, j in zip(h_scores, j_scores) if h == 0 and j >= 1)
 
     per_stratum_dir: dict[str, Any] = {}
     flipped_ge1: list[str] = []
@@ -1199,6 +1221,10 @@ def _compute_human_vs_judge(
         "kappa_3way": uw["kappa"],
         "exact_agree": float(qw["exact_agree"]),
         "spearman_rho": rho,
+        "fn_ge1_count": int(fn_ge1_count),
+        "fp_ge1_count": int(fp_ge1_count),
+        "fn_ge1_rate": float(fn_ge1_count) / float(n),
+        "fp_ge1_rate": float(fp_ge1_count) / float(n),
         "confusion_matrix_3x3": qw["cm"],
         "direction_flip_check": {
             "n_strata": len(per_stratum_dir),
@@ -1249,11 +1275,20 @@ def _compute_inter_annotator(
     fk_ge1 = fleiss_kappa(rows_ge1, (0, 1))
     fk_eq2 = fleiss_kappa(rows_eq2, (0, 1))
 
+    by_rater_3way = [[rm[bid] for bid in ordered_ids] for rm in rater_maps]
+    by_rater_ge1 = [[int(rm[bid] >= 1) for bid in ordered_ids] for rm in rater_maps]
+    ka_ordinal = krippendorff_alpha(by_rater_3way, metric="ordinal")
+    ka_nominal = krippendorff_alpha(by_rater_3way, metric="nominal")
+    ka_ge1 = krippendorff_alpha(by_rater_ge1, metric="nominal")
+
     return {
         "n_raters": int(n_raters),
         "fleiss_kappa_3way": fk_3way["kappa"],
         "fleiss_kappa_ge1": fk_ge1["kappa"],
         "fleiss_kappa_eq2": fk_eq2["kappa"],
+        "krippendorff_alpha_ordinal": ka_ordinal,
+        "krippendorff_alpha_nominal": ka_nominal,
+        "krippendorff_alpha_ge1": ka_ge1,
         "fleiss_details": {
             "3way": fk_3way,
             "ge1": fk_ge1,
@@ -1284,7 +1319,7 @@ def _fmt_opt(val: float | None, digits: int = 4) -> str:
 
 def render_calibration_markdown(report: dict[str, Any]) -> str:
     lines: list[str] = []
-    lines.append("# Double-Blind Human Evaluation & Three-Family Judge Calibration\n")
+    lines.append("# Double-Blind Human Evaluation & Dual-Judge Calibration\n")
     lines.append(
         f"- **Items Scored**: `{report['n_items']}` | **Raters**: `{report['n_raters']}`"
     )
@@ -1312,9 +1347,9 @@ def render_calibration_markdown(report: dict[str, Any]) -> str:
 
     lines.append("\n## 2. Human vs LLM Judge Family Calibration\n")
     lines.append(
-        "| Judge Family | N | QWK | kappa(`>=1`) | kappa(`=2`) | kappa(3-class) | Exact Agree | Spearman rho | Dir Flips (`>=1` / `=2`) |"
+        "| Judge Family | N | QWK | kappa(`>=1`) | kappa(`=2`) | kappa(3-class) | Exact Agree | FN(`>=1`) | FP(`>=1`) | Spearman rho | Dir Flips (`>=1` / `=2`) |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for fam in JUDGE_FAMILIES:
         if fam not in report["human_vs_judges"]:
             continue
@@ -1323,6 +1358,7 @@ def render_calibration_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{fam}` | {jv['n']} | {_fmt_opt(jv['qwk'])} | {_fmt_opt(jv['kappa_ge1'])} | "
             f"{_fmt_opt(jv['kappa_eq2'])} | {_fmt_opt(jv['kappa_3way'])} | {jv['exact_agree'] * 100:.2f}% | "
+            f"{jv['fn_ge1_rate'] * 100:.1f}% | {jv['fp_ge1_rate'] * 100:.1f}% | "
             f"{_fmt_opt(jv['spearman_rho'])} | {dfc['n_flips_ge1']}/{dfc['n_strata']} / {dfc['n_flips_eq2']}/{dfc['n_strata']} |"
         )
 
@@ -1330,9 +1366,11 @@ def render_calibration_markdown(report: dict[str, Any]) -> str:
     if iaa is not None:
         lines.append("\n## 3. Multi-Rater Inter-Annotator Agreement\n")
         lines.append(
-            f"- **Raters**: `{iaa['n_raters']}` | **Fleiss' kappa (3-class)**: `{_fmt_opt(iaa['fleiss_kappa_3way'])}` | "
-            f"**Fleiss' kappa (`>=1`)**: `{_fmt_opt(iaa['fleiss_kappa_ge1'])}` | "
-            f"**Fleiss' kappa (`=2`)**: `{_fmt_opt(iaa['fleiss_kappa_eq2'])}` | "
+            f"- **Raters**: `{iaa['n_raters']}` | **Krippendorff's alpha (ordinal / nominal / `>=1`)**: "
+            f"`{_fmt_opt(iaa['krippendorff_alpha_ordinal'])}` / `{_fmt_opt(iaa['krippendorff_alpha_nominal'])}` / "
+            f"`{_fmt_opt(iaa['krippendorff_alpha_ge1'])}` | "
+            f"**Fleiss' kappa (3-class / `>=1` / `=2`)**: `{_fmt_opt(iaa['fleiss_kappa_3way'])}` / "
+            f"`{_fmt_opt(iaa['fleiss_kappa_ge1'])}` / `{_fmt_opt(iaa['fleiss_kappa_eq2'])}` | "
             f"**Mean Pairwise QWK**: `{_fmt_opt(iaa['mean_pairwise_qwk'])}`\n"
         )
         lines.append("| Rater Pair | N | QWK | kappa(`>=1`) | kappa(`=2`) | kappa(3-class) | Exact Agree |")
@@ -1391,26 +1429,42 @@ def score_human_eval_forms(
         if jres is not None:
             human_vs_judges[fam] = jres
 
+    median_by_id: dict[str, int] = {
+        bid: int(round(statistics.median([rm[bid] for rm in rater_maps]))) for bid in ordered_ids
+    }
+    human_median_vs_judges: dict[str, Any] = {}
+    for fam in JUDGE_FAMILIES:
+        mres = _compute_human_vs_judge(ordered_ids, key_by_id, median_by_id, fam)
+        if mres is not None:
+            human_median_vs_judges[fam] = mres
+
     inter_annotator = _compute_inter_annotator(ordered_ids, rater_maps)
 
     per_rater: list[dict[str, Any]] = []
     for r_idx, (fpath, rmap) in enumerate(zip(filled_forms, rater_maps)):
         r_rows = [(key_by_id[bid], rmap[bid]) for bid in ordered_ids]
+        r_vs_judges: dict[str, Any] = {}
+        for fam in JUDGE_FAMILIES:
+            rj = _compute_human_vs_judge(ordered_ids, key_by_id, rmap, fam)
+            if rj is not None:
+                r_vs_judges[fam] = rj
         per_rater.append(
             {
                 "rater_index": int(r_idx),
                 "form_name": Path(fpath).name,
                 "overall": _compute_bw_sh_block(r_rows),
+                "vs_judges": r_vs_judges,
             }
         )
 
     report = {
-        "schema_version": "human_eval_calibration_v1",
+        "schema_version": "human_eval_calibration_v2",
         "n_items": len(ordered_ids),
         "n_raters": len(rater_maps),
         "overall": overall_stats,
         "per_stratum": per_stratum_stats,
         "human_vs_judges": human_vs_judges,
+        "human_median_vs_judges": human_median_vs_judges,
         "inter_annotator": inter_annotator,
         "per_rater": per_rater,
     }
@@ -1429,7 +1483,7 @@ def score_human_eval_forms(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Double-Blind Human Evaluation Packet Exporter & 3-Family Judge Calibration Scorer."
+        description="Double-Blind Human Evaluation Packet Exporter & Dual-Judge Calibration Scorer."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -1438,14 +1492,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_exp.add_argument(
         "--strata-json",
         type=Path,
-        default=None,
-        help="Optional JSON config listing strata and judge_files; defaults to audited non-sel stage strata.",
-    )
-    p_exp.add_argument(
-        "--evidence-root",
-        type=Path,
-        default=None,
-        help="Optional override for default artifacts root.",
+        required=True,
+        help="JSON config listing strata, domain labels, and judge_files.",
     )
     p_exp.add_argument(
         "--n-total",
@@ -1474,21 +1522,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.subcommand == "export":
-        try:
-            summary = export_human_eval_packet(
-                out_dir=args.out_dir,
-                strata_json=args.strata_json,
-                evidence_root=args.evidence_root,
-                n_total=args.n_total,
-                seed=args.seed,
-            )
-        except FileNotFoundError as exc:
-            if args.strata_json is not None:
-                raise
-            parser.error(
-                f"{exc}; the built-in default strata need these judge files, "
-                "pass --strata-json with your own strata config"
-            )
+        summary = export_human_eval_packet(
+            out_dir=args.out_dir,
+            strata_json=args.strata_json,
+            n_total=args.n_total,
+            seed=args.seed,
+        )
         print(
             f"EXPORT_OK n_items={summary['n_items']} n_strata={summary['n_strata']} "
             f"seed={summary['seed']} out_dir={args.out_dir}"

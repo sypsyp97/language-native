@@ -1,10 +1,8 @@
-"""CED multimodal interfaces: Layer-0 baseline, B1 mid-layer direct injection, and B2 global-KV injection."""
+"""Multimodal splicing interfaces: Layer-0 input injection and B1 mid-layer direct splicing."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
-import time
 from typing import Literal
 
 import torch
@@ -15,9 +13,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 __all__ = [
     "CedConfig",
     "ModalityProjector",
-    "GlobalKvProjector",
     "CedMultimodalLM",
-    "benchmark_prefill_latency",
 ]
 
 
@@ -29,7 +25,7 @@ def _check_pos_int(name: str, value: object, min_val: int = 1) -> int:
 
 @dataclass(frozen=True)
 class CedConfig:
-    mode: Literal["layer0", "b1_mid", "b2_kv"]
+    mode: Literal["layer0", "b1_mid"]
     split_layer: int
     modality_dim: int
     hidden_size: int
@@ -37,11 +33,10 @@ class CedConfig:
     num_attention_heads: int
     num_key_value_heads: int
     head_dim: int
-    kv_bottleneck_dim: int = 512
     projector_hidden_dim: int | None = None
 
     def __post_init__(self) -> None:
-        if self.mode not in ("layer0", "b1_mid", "b2_kv"):
+        if self.mode not in ("layer0", "b1_mid"):
             raise ValueError(f"unsupported mode {self.mode!r}")
         _check_pos_int("modality_dim", self.modality_dim, 1)
         _check_pos_int("hidden_size", self.hidden_size, 1)
@@ -49,7 +44,6 @@ class CedConfig:
         _check_pos_int("num_attention_heads", self.num_attention_heads, 1)
         _check_pos_int("num_key_value_heads", self.num_key_value_heads, 1)
         _check_pos_int("head_dim", self.head_dim, 1)
-        _check_pos_int("kv_bottleneck_dim", self.kv_bottleneck_dim, 1)
         if self.projector_hidden_dim is not None:
             _check_pos_int("projector_hidden_dim", self.projector_hidden_dim, 1)
         if self.num_attention_heads % self.num_key_value_heads != 0:
@@ -91,42 +85,6 @@ class ModalityProjector(nn.Module):
         return self.norm(h) * self.scale
 
 
-class GlobalKvProjector(nn.Module):
-    """Shared bottleneck + single fused GEMM emitting per-decoder-layer (K, V) pairs for B2 CED."""
-
-    def __init__(
-        self,
-        modality_dim: int,
-        kv_bottleneck_dim: int,
-        num_decoder_layers: int,
-        num_key_value_heads: int,
-        head_dim: int,
-    ) -> None:
-        super().__init__()
-        self.modality_dim = _check_pos_int("modality_dim", modality_dim, 1)
-        self.kv_bottleneck_dim = _check_pos_int("kv_bottleneck_dim", kv_bottleneck_dim, 1)
-        self.num_decoder_layers = _check_pos_int("num_decoder_layers", num_decoder_layers, 1)
-        self.num_key_value_heads = _check_pos_int("num_key_value_heads", num_key_value_heads, 1)
-        self.head_dim = _check_pos_int("head_dim", head_dim, 1)
-        self.stem = nn.Linear(self.modality_dim, self.kv_bottleneck_dim)
-        self.norm = nn.LayerNorm(self.kv_bottleneck_dim)
-        out_dim = self.num_decoder_layers * 2 * self.num_key_value_heads * self.head_dim
-        # Single packed linear readout converts L_dec small GEMMs into one Tensor-Core-saturated GEMM.
-        self.kv_proj = nn.Linear(self.kv_bottleneck_dim, out_dim)
-
-    def forward(self, h_mod: Tensor) -> list[tuple[Tensor, Tensor]]:
-        if h_mod.ndim != 3 or h_mod.shape[-1] != self.modality_dim:
-            raise ValueError(f"expected (B, M, {self.modality_dim}), got {tuple(h_mod.shape)}")
-        bsz, m_len, _ = h_mod.shape
-        z = self.norm(F.gelu(self.stem(h_mod)))
-        kv = self.kv_proj(z).view(
-            bsz, m_len, self.num_decoder_layers, 2, self.num_key_value_heads, self.head_dim
-        )
-        # Transpose once to (L_dec, 2, B, H_kv, M, D) for contiguous per-layer slices.
-        kv = kv.permute(2, 3, 0, 4, 1, 5).contiguous()
-        return [(kv[i, 0], kv[i, 1]) for i in range(self.num_decoder_layers)]
-
-
 def _rotate_half(x: Tensor) -> Tensor:
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((-x2, x1), dim=-1)
@@ -157,7 +115,7 @@ def _build_sdpa_mask(
 
 
 class CedMultimodalLM(nn.Module):
-    """Unified wrapper implementing Layer-0, B1 mid-layer injection, and B2 global-KV CED interfaces."""
+    """Unified wrapper implementing Layer-0 and B1 mid-layer direct splicing interfaces."""
 
     def __init__(self, base_lm: nn.Module, config: CedConfig) -> None:
         super().__init__()
@@ -177,20 +135,11 @@ class CedMultimodalLM(nn.Module):
         self.base_lm = base_lm
         self.config = config
         self.gradient_checkpointing: bool = False
-        if config.mode == "b2_kv":
-            self.projector: nn.Module = GlobalKvProjector(
-                modality_dim=config.modality_dim,
-                kv_bottleneck_dim=config.kv_bottleneck_dim,
-                num_decoder_layers=config.num_hidden_layers - config.split_layer,
-                num_key_value_heads=config.num_key_value_heads,
-                head_dim=config.head_dim,
-            )
-        else:
-            self.projector = ModalityProjector(
-                modality_dim=config.modality_dim,
-                hidden_size=config.hidden_size,
-                projector_hidden_dim=config.projector_hidden_dim,
-            )
+        self.projector: nn.Module = ModalityProjector(
+            modality_dim=config.modality_dim,
+            hidden_size=config.hidden_size,
+            projector_hidden_dim=config.projector_hidden_dim,
+        )
 
     def _run_decoder_layer(
         self,
@@ -202,10 +151,6 @@ class CedMultimodalLM(nn.Module):
         is_causal: bool,
         key_valid: Tensor | None = None,
         past_kv: tuple[Tensor, Tensor, Tensor] | None = None,
-        modal_kv: tuple[Tensor, Tensor] | None = None,
-        cos_m: Tensor | None = None,
-        sin_m: Tensor | None = None,
-        insert_pos: int = 0,
         use_cache: bool = False,
     ) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor] | None]:
         bsz, seq_len, _ = hidden.shape
@@ -229,15 +174,6 @@ class CedMultimodalLM(nn.Module):
 
         q = _apply_rotary(q, cos_q, sin_q)
         k = _apply_rotary(k, cos_q, sin_q)
-
-        if modal_kv is not None:
-            assert cos_m is not None and sin_m is not None
-            raw_mk, mv = modal_kv
-            if hasattr(attn, "k_norm"):
-                raw_mk = attn.k_norm(raw_mk)
-            mk = _apply_rotary(raw_mk, cos_m, sin_m)
-            k = torch.cat((k[:, :, :insert_pos], mk, k[:, :, insert_pos:]), dim=2)
-            v = torch.cat((v[:, :, :insert_pos], mv, v[:, :, insert_pos:]), dim=2)
 
         if past_kv is not None:
             k = torch.cat((past_kv[0], k), dim=2)
@@ -275,42 +211,16 @@ class CedMultimodalLM(nn.Module):
         is_causal: bool,
         key_valid: Tensor | None = None,
         past_kv: tuple[Tensor, Tensor, Tensor] | None = None,
-        modal_kv: tuple[Tensor, Tensor] | None = None,
-        cos_m: Tensor | None = None,
-        sin_m: Tensor | None = None,
-        insert_pos: int = 0,
         use_cache: bool = False,
     ) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor] | None]:
         if self.training and self.gradient_checkpointing and not use_cache and past_kv is None:
-            if modal_kv is not None:
-                mk, mv = modal_kv
-                out = grad_checkpoint(
-                    lambda h, k_in, v_in: self._run_decoder_layer(
-                        layer,
-                        h,
-                        cos_q,
-                        sin_q,
-                        sdpa_mask,
-                        is_causal,
-                        modal_kv=(k_in, v_in),
-                        cos_m=cos_m,
-                        sin_m=sin_m,
-                        insert_pos=insert_pos,
-                        use_cache=False,
-                    )[0],
-                    hidden,
-                    mk,
-                    mv,
-                    use_reentrant=False,
-                )
-            else:
-                out = grad_checkpoint(
-                    lambda h: self._run_decoder_layer(
-                        layer, h, cos_q, sin_q, sdpa_mask, is_causal, use_cache=False
-                    )[0],
-                    hidden,
-                    use_reentrant=False,
-                )
+            out = grad_checkpoint(
+                lambda h: self._run_decoder_layer(
+                    layer, h, cos_q, sin_q, sdpa_mask, is_causal, use_cache=False
+                )[0],
+                hidden,
+                use_reentrant=False,
+            )
             return out, None
         return self._run_decoder_layer(
             layer,
@@ -321,10 +231,6 @@ class CedMultimodalLM(nn.Module):
             is_causal,
             key_valid=key_valid,
             past_kv=past_kv,
-            modal_kv=modal_kv,
-            cos_m=cos_m,
-            sin_m=sin_m,
-            insert_pos=insert_pos,
             use_cache=use_cache,
         )
 
@@ -366,7 +272,7 @@ class CedMultimodalLM(nn.Module):
         rotary_emb = self.base_lm.model.rotary_emb
         new_caches: list[tuple[Tensor, Tensor, Tensor]] = []
 
-        # Incremental cached decode path (identical across layer0, b1_mid, b2_kv).
+        # Incremental cached decode path (identical across layer0 and b1_mid).
         if past_key_values is not None:
             if len(past_key_values) != len(layers):
                 raise ValueError(f"expected {len(layers)} cached layers, got {len(past_key_values)}")
@@ -411,7 +317,7 @@ class CedMultimodalLM(nn.Module):
                 "past_key_values": tuple(new_caches) if use_cache else None,
             }
 
-        # Prefill path (text-only with cache OR multimodal layer0 / b1_mid / b2_kv).
+        # Prefill path (text-only with cache OR multimodal layer0 / b1_mid).
         has_padding = attention_mask is not None and not bool(attention_mask.bool().all())
         text_valid = None if not has_padding else attention_mask.bool()
         hidden = self.base_lm.model.embed_tokens(input_ids)
@@ -463,58 +369,13 @@ class CedMultimodalLM(nn.Module):
             else None
         )
 
-        mode = self.config.mode
         split = self.config.split_layer
-
-        if mode in ("layer0", "b1_mid"):
-            mod_emb = self.projector(modality_tokens).to(dtype=hidden.dtype)
-            cos_full, sin_full = rotary_emb(hidden, full_pos)
-            upper_mask = _build_sdpa_mask(full_pos, full_pos, full_valid, dtype=hidden.dtype) if has_padding else None
-            for idx, layer in enumerate(layers):
-                if idx == split:
-                    hidden = torch.cat((hidden[:, :insert_pos], mod_emb, hidden[:, insert_pos:]), dim=1)
-                if idx < split:
-                    hidden, kv = self._call_layer(
-                        layer,
-                        hidden,
-                        cos_q=cos_lower,
-                        sin_q=sin_lower,
-                        sdpa_mask=lower_mask,
-                        is_causal=True,
-                        key_valid=text_valid,
-                        use_cache=use_cache,
-                    )
-                else:
-                    hidden, kv = self._call_layer(
-                        layer,
-                        hidden,
-                        cos_q=cos_full,
-                        sin_q=sin_full,
-                        sdpa_mask=upper_mask,
-                        is_causal=True,
-                        key_valid=full_valid,
-                        use_cache=use_cache,
-                    )
-                if use_cache and kv is not None:
-                    new_caches.append(kv)
-            text_hidden = torch.cat((hidden[:, :insert_pos], hidden[:, insert_pos + m_len :]), dim=1)
-            logits = self.base_lm.lm_head(self.base_lm.model.norm(text_hidden))
-            return {
-                "logits": logits,
-                "loss": self._compute_loss(logits, labels),
-                "past_key_values": tuple(new_caches) if use_cache else None,
-            }
-
-        # mode == "b2_kv": text-only Q/O/MLP throughout; inject projected (K, V) at layers >= split.
-        raw_kv_pairs = self.projector(modality_tokens)
-        kv_pairs = [(k.to(dtype=hidden.dtype), v.to(dtype=hidden.dtype)) for k, v in raw_kv_pairs]
-        modal_pos = full_pos[:, insert_pos : insert_pos + m_len]
-        text_pos_shifted = torch.cat((full_pos[:, :insert_pos], full_pos[:, insert_pos + m_len :]), dim=1)
-        cos_shifted, sin_shifted = rotary_emb(hidden, text_pos_shifted)
-        cos_modal, sin_modal = rotary_emb(hidden, modal_pos)
-        upper_b2_mask = _build_sdpa_mask(text_pos_shifted, full_pos, full_valid, dtype=hidden.dtype)
-
+        mod_emb = self.projector(modality_tokens).to(dtype=hidden.dtype)
+        cos_full, sin_full = rotary_emb(hidden, full_pos)
+        upper_mask = _build_sdpa_mask(full_pos, full_pos, full_valid, dtype=hidden.dtype) if has_padding else None
         for idx, layer in enumerate(layers):
+            if idx == split:
+                hidden = torch.cat((hidden[:, :insert_pos], mod_emb, hidden[:, insert_pos:]), dim=1)
             if idx < split:
                 hidden, kv = self._call_layer(
                     layer,
@@ -530,84 +391,19 @@ class CedMultimodalLM(nn.Module):
                 hidden, kv = self._call_layer(
                     layer,
                     hidden,
-                    cos_q=cos_shifted,
-                    sin_q=sin_shifted,
-                    sdpa_mask=upper_b2_mask,
-                    is_causal=False,
+                    cos_q=cos_full,
+                    sin_q=sin_full,
+                    sdpa_mask=upper_mask,
+                    is_causal=True,
                     key_valid=full_valid,
-                    modal_kv=kv_pairs[idx - split],
-                    cos_m=cos_modal,
-                    sin_m=sin_modal,
-                    insert_pos=insert_pos,
                     use_cache=use_cache,
                 )
             if use_cache and kv is not None:
                 new_caches.append(kv)
-
-        logits = self.base_lm.lm_head(self.base_lm.model.norm(hidden))
+        text_hidden = torch.cat((hidden[:, :insert_pos], hidden[:, insert_pos + m_len :]), dim=1)
+        logits = self.base_lm.lm_head(self.base_lm.model.norm(text_hidden))
         return {
             "logits": logits,
             "loss": self._compute_loss(logits, labels),
             "past_key_values": tuple(new_caches) if use_cache else None,
         }
-
-
-@torch.inference_mode()
-def benchmark_prefill_latency(
-    model: CedMultimodalLM,
-    modality_lengths: Sequence[int],
-    text_len: int = 64,
-    batch_size: int = 1,
-    warmup: int = 5,
-    trials: int = 20,
-) -> list[dict[str, float | int | str]]:
-    _check_pos_int("text_len", text_len, 1)
-    _check_pos_int("batch_size", batch_size, 1)
-    _check_pos_int("warmup", warmup, 0)
-    _check_pos_int("trials", trials, 1)
-    lengths = [_check_pos_int("modality_length", m, 1) for m in modality_lengths]
-    if not lengths:
-        raise ValueError("modality_lengths must be non-empty")
-
-    param = next(model.parameters())
-    device = param.device
-    dtype = param.dtype
-    vocab = int(model.base_lm.config.vocab_size)
-    mod_dim = model.config.modality_dim
-    is_cuda = device.type == "cuda"
-
-    rows: list[dict[str, float | int | str]] = []
-    for m_len in lengths:
-        ids = torch.randint(0, vocab, (batch_size, text_len), device=device)
-        mod_toks = torch.randn((batch_size, m_len, mod_dim), device=device, dtype=dtype)
-
-        for _ in range(warmup):
-            model(input_ids=ids, modality_tokens=mod_toks, insert_pos=0, use_cache=False)
-        if is_cuda:
-            torch.cuda.synchronize(device)
-            start_ev = torch.cuda.Event(enable_timing=True)
-            end_ev = torch.cuda.Event(enable_timing=True)
-            start_ev.record()
-            for _ in range(trials):
-                model(input_ids=ids, modality_tokens=mod_toks, insert_pos=0, use_cache=False)
-            end_ev.record()
-            torch.cuda.synchronize(device)
-            latency_ms = float(start_ev.elapsed_time(end_ev)) / trials
-        else:
-            t0 = time.perf_counter()
-            for _ in range(trials):
-                model(input_ids=ids, modality_tokens=mod_toks, insert_pos=0, use_cache=False)
-            t1 = time.perf_counter()
-            latency_ms = float((t1 - t0) * 1000.0) / trials
-
-        total_tokens = batch_size * (text_len + m_len)
-        tokens_per_sec = float(total_tokens * 1000.0 / latency_ms) if latency_ms > 0.0 else 0.0
-        rows.append({
-            "mode": model.config.mode,
-            "split_layer": model.config.split_layer,
-            "modality_len": m_len,
-            "text_len": text_len,
-            "latency_ms": latency_ms,
-            "tokens_per_sec": tokens_per_sec,
-        })
-    return rows

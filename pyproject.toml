@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "language-native"
-version = "4.0.0"
+version = "4.1.0"
 description = "Reference implementation of Language as a First-Class Citizen in Multimodal Representation Learning (Language-Native, arXiv:2612.02712v4)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -18,11 +18,17 @@ dependencies = [
     "pillow>=10.0.0",
     "einops>=0.8.0",
     "open-clip-torch>=3.0.0",
+    "timm>=1.0.0",
+    "huggingface-hub>=0.28.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sypsyp97/language-native"
+Repository = "https://github.com/sypsyp97/language-native"
+Paper = "https://arxiv.org/abs/2612.02712"
 
 [project.optional-dependencies]
 reverse = ["diffusers>=0.32.0", "accelerate>=1.0.0"]
-vlm = ["av>=12.0.0", "peft>=0.13.0", "timm>=1.0.0"]
 dev = ["pytest>=8.0.0", "ruff>=0.8.0"]
 
 [tool.setuptools.packages.find]
