@@ -1,4 +1,4 @@
-"""Verified arXiv:2612.02712v4 encoder, LLM, reverse generator, and benchmark registry."""
+"""Encoder, LLM, reverse generator, and benchmark registry for Language-Native (arXiv:2612.02712)."""
 
 from __future__ import annotations
 
@@ -285,7 +285,7 @@ class GeneratorSpec:
 
 @dataclass(frozen=True)
 class BenchmarkSpec:
-    """Verified public benchmark specification used in arXiv:2612.02712v4."""
+    """Public benchmark specification used in arXiv:2612.02712."""
 
     key: str
     hf_id: str

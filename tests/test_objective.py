@@ -27,11 +27,11 @@ def inputs():
 
 # Captured from d55dfc2 on CPU with torch 2.15.0, input seed 23 and CLI seed 42.
 DATA = ROOT / "tests/data"
-FROZEN = load_file(DATA / "v3.safetensors")
+FROZEN = load_file(DATA / "objective_reference.safetensors")
 
 
 @pytest.fixture
-def v3():
+def reference_losses():
     return {k.removeprefix("metric."): v for k, v in FROZEN.items() if k.startswith("metric.")}
 
 
@@ -42,23 +42,23 @@ def test_unit_weights_keyword():
 
 
 @pytest.mark.parametrize("kwargs", [{}, {"loss_weights": (1, 1, 1)}])
-def test_exact_v3_objective(inputs, v3, kwargs):
+def test_exact_reference_objective(inputs, reference_losses, kwargs):
     total, stats = losses.compute_unit_weighted_objective(*inputs, **kwargs)
-    assert torch.equal(total, v3["loss_total"])
-    torch.testing.assert_close(stats, v3, atol=0, rtol=0)
+    assert torch.equal(total, reference_losses["loss_total"])
+    torch.testing.assert_close(stats, reference_losses, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("weights", [(1, 0, 1), (1, 1, 0), (0, 0, 0), (0.25, 2, 1.5)])
-def test_weighted_sum(inputs, v3, weights):
+def test_weighted_sum(inputs, reference_losses, weights):
     total, stats = losses.compute_unit_weighted_objective(*inputs, loss_weights=weights)
     a, g, s = weights
-    expected = a * v3["loss_align"] + g * v3["loss_geom"] + s * v3["loss_ssl"]
+    expected = a * reference_losses["loss_align"] + g * reference_losses["loss_geom"] + s * reference_losses["loss_ssl"]
     for value in (total, stats["loss_total"]):
         if all(w in (0, 1) for w in weights):
             assert torch.equal(value, expected)
         else:
             torch.testing.assert_close(value, expected, rtol=1e-6, atol=1e-7)
-    assert stats.keys() == v3.keys()
+    assert stats.keys() == reference_losses.keys()
 
 
 @pytest.mark.parametrize("weights", [(-1, 1, 1), (1, float("nan"), 1), (1, 1, float("inf"))])
@@ -68,13 +68,13 @@ def test_invalid_weights(inputs, weights):
 
 
 @pytest.mark.parametrize("geom", [0, 1])
-def test_no_private_space(inputs, v3, monkeypatch, geom):
+def test_no_private_space(inputs, reference_losses, monkeypatch, geom):
     def undefined(*args, **kwargs):
         pytest.fail("The private loss received an empty subspace.")
 
     monkeypatch.setattr(losses, "compute_private_profile_nll", undefined)
     total, stats = losses.compute_unit_weighted_objective(*inputs, shared_dim=8, loss_weights=(1, geom, 0))
-    assert torch.equal(total, v3["loss_align"] + geom * v3["loss_geom"])
+    assert torch.equal(total, reference_losses["loss_align"] + geom * reference_losses["loss_geom"])
     assert stats["loss_ssl"].item() == 0
     assert PRIVATE.isdisjoint(stats)
     assert all(torch.isfinite(value).all() for value in stats.values())
@@ -101,7 +101,7 @@ def test_skip_undefined_covariance(inputs, monkeypatch):
 
 
 @pytest.mark.parametrize("mask", ["t_mask", "paired_mask"])
-def test_skip_undefined_alignment(inputs, v3, monkeypatch, mask):
+def test_skip_undefined_alignment(inputs, reference_losses, monkeypatch, mask):
     def undefined(*args, **kwargs):
         pytest.fail("Alignment requires paired examples with valid text.")
 
@@ -112,9 +112,9 @@ def test_skip_undefined_alignment(inputs, v3, monkeypatch, mask):
         *inputs, loss_weights=(0, 1, 1), **{mask: torch.zeros(shape, dtype=torch.bool)}
     )
     assert torch.isfinite(total)
-    assert stats["loss_total"] == total == v3["loss_geom"] + v3["loss_ssl"]
-    assert v3.keys() <= stats.keys()
-    for key in v3:
+    assert stats["loss_total"] == total == reference_losses["loss_geom"] + reference_losses["loss_ssl"]
+    assert reference_losses.keys() <= stats.keys()
+    for key in reference_losses:
         if key in {"loss_align", "loss_global", "loss_tok"} or key.startswith(("global_", "tok_")):
             assert math.isnan(stats[key]), key
 
@@ -168,7 +168,7 @@ def test_zero_steps_evaluates_once(train):
     _, summary = train("--loss-weights", "1:1:1", steps=0)
     assert summary["steps"] == 0
     assert summary["unfreeze_top_k"] == 4
-    assert summary["final_losses"] == json.loads((DATA / "v3.json").read_text())["final_losses"]
+    assert summary["final_losses"] == json.loads((DATA / "cli_reference.json").read_text())["final_losses"]
 
 
 def check_recipe(summary, weights, frac):
@@ -184,7 +184,7 @@ def test_train_default_equals_explicit_recipe(train, flags, inputs):
     assert summary["optimizer"] == "adamw"
     expected = {k: v for k, v in FROZEN.items() if not k.startswith("metric.")}
     torch.testing.assert_close(state, expected, rtol=0, atol=0)
-    assert summary["final_losses"] == json.loads((DATA / "v3.json").read_text())["final_losses"]
+    assert summary["final_losses"] == json.loads((DATA / "cli_reference.json").read_text())["final_losses"]
     check_update(inputs, state, summary, 1, 1, 1, 0.5)
     check_recipe(summary, [1.0, 1.0, 1.0], 0.5)
 
@@ -270,6 +270,6 @@ def test_training_argparse_errors(train, flags, capsys):
 def test_normuon_training_step(train):
     state, summary = train("--optimizer", "normuon")
     assert summary["optimizer"] == "normuon"
-    assert summary["final_losses"] == json.loads((DATA / "v3.json").read_text())["final_losses"]
+    assert summary["final_losses"] == json.loads((DATA / "cli_reference.json").read_text())["final_losses"]
     assert torch.isfinite(state["shared_proj.weight"]).all()
     assert not torch.equal(state["shared_proj.weight"], FROZEN["shared_proj.weight"])

@@ -1,4 +1,4 @@
-"""Offline release contracts for alignment, transport, and evaluation."""
+"""Offline contracts for alignment, transport, and evaluation."""
 
 import importlib.util
 import inspect
@@ -714,12 +714,12 @@ def test_encoder_schedule(tmp_path, monkeypatch):
                      "--out-ckpt", str(checkpoint), "--summary-json", str(summary), *flags]) == 0
         return json.loads(summary.read_text())
 
-    frozen = load_file(data / "v3.safetensors")
+    frozen = load_file(data / "objective_reference.safetensors")
     expected = {k: v for k, v in frozen.items() if not k.startswith("metric.")}
     for flags in ((), ("--optimizer", "adamw", "--schedule", "constant")):
         result = run(1, *flags)
         assert (result["optimizer"], result["schedule"]) == ("adamw", "constant")
-        assert result["final_losses"] == json.loads((data / "v3.json").read_text())["final_losses"]
+        assert result["final_losses"] == json.loads((data / "cli_reference.json").read_text())["final_losses"]
         torch.testing.assert_close(load_file(checkpoint), expected, rtol=0, atol=0)
 
     run(10, "--schedule", "constant")

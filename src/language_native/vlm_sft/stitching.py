@@ -1,6 +1,6 @@
 """Downstream VLM SFT L=0 input-MLP connectors, native FP32 LoRA, and K2-Horizon-3.7B chat formatters.
 
-Implements the exact 3-arm L=0 controlled comparison from arXiv:2612.02712v4 Section 6 & Appendix F
+Implements the three-arm L=0 controlled comparison from arXiv:2612.02712 Section 6 & Appendix F
 on ``IFM/K2-Horizon-3.7B`` (0M / 10M / 50M / 200M multimodal tokens):
   - ``llava_mlp`` : Stock frozen V-JEPA 2.1 ViT-L + 2-layer GELU MLP @ L=0
   - ``lit_mlp``   : LiT/SigLIP-aligned frozen V-JEPA 2.1 ViT-L + 2-layer GELU MLP @ L=0
@@ -89,7 +89,7 @@ def build_stitching_connector(
     llm_dim: int = 2560,
     hidden_dim: int | None = None,
 ) -> nn.Module:
-    """Instantiate the L=0 2-layer GELU MLP connector for one of the three v4 VLM SFT arms."""
+    """Instantiate the L=0 2-layer GELU MLP connector for one of the three VLM SFT arms."""
     if arm not in VLM_STITCH_ARMS:
         raise ValueError(f"Unsupported VLM SFT arm: {arm!r}; expected one of {VLM_STITCH_ARMS}")
     return LlavaMlpConnector(vis_dim, llm_dim, hidden_dim=hidden_dim)

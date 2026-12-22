@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "language-native"
-version = "4.1.0"
-description = "Reference implementation of Language as a First-Class Citizen in Multimodal Representation Learning (Language-Native, arXiv:2612.02712v4)"
+version = "1.0.0"
+description = "Reference implementation for Language as a First-Class Citizen in Multimodal Representation Learning (arXiv:2612.02712)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"

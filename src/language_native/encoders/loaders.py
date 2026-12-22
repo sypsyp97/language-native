@@ -1,4 +1,4 @@
-"""Unified split encoder adapters for arXiv:2612.02712v4 multimodal backbones.
+"""Unified split encoder adapters for Language-Native multimodal backbones (arXiv:2612.02712).
 
 Every adapter follows the split-encoder contract:
 - Frozen stem + frozen lower transformer blocks execute once under ``torch.no_grad()``.

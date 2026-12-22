@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Downstream VLM SFT L=0 Trainer for K2-Horizon-3.7B (arXiv:2612.02712v4 Section 6 & Appendix F).
+"""Downstream VLM SFT L=0 Trainer for K2-Horizon-3.7B (arXiv:2612.02712 Section 6 & Appendix F).
 
 Trains the three controlled L=0 input-MLP stitching arms (``llava_mlp``, ``lit_mlp``, ``ln_l0``)
 on ``IFM/K2-Horizon-3.7B`` using the decontaminated ``vlm-pack`` WebDataset pack with:
@@ -61,7 +61,7 @@ from language_native.vlm_sft.stitching import (  # noqa: E402
     splice_visual_tokens_out_of_place,
 )
 
-VLM_SFT_SCHEMA_VERSION = "vlm_sft_v4"
+VLM_SFT_SCHEMA_VERSION = "vlm_sft_v1"
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 DEFAULT_MILESTONES = (0, 10_000_000, 50_000_000, 200_000_000)

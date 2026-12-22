@@ -1,4 +1,4 @@
-"""Offline CPU contracts for the public 4.1 release."""
+"""Offline CPU contracts for core objectives, adapters, and splicing."""
 
 import json
 import math
@@ -710,7 +710,7 @@ def test_series_orthogonal_split_and_forecast_modes(adapter):
         assert not torch.allclose(outputs[mode], outputs["full"])
 
 
-def test_release_registry_and_split_adapters():
+def test_registry_and_split_adapters():
     # Exact sets also catch accidental reintroduction of retired entries.
     assert set(registry.SOTA_ENCODERS) == {
         "dinov3_vitb16", "dinov3_vitl16", "openvision2_vitl14_224", "c_radiov3_l",

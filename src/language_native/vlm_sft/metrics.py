@@ -17,7 +17,7 @@ def compute_delta_vis_metrics(
 ) -> dict[str, float | dict[str, float]]:
     """Compute VisMean, BlindMean, net visual grounding Delta_vis = VisMean - BlindMean, and visual share.
 
-    Matches Appendix F of arXiv:2612.02712v4:
+    Matches Appendix F of arXiv:2612.02712:
     ``true_visual_share = (Delta_vis_t - Delta_vis_0) / (VisMean_t - VisMean_0)`` when
     ``VisMean_t - VisMean_0 > 1e-12`` (and ``0.0`` when overall visual performance does not
     improve over baseline), where ``Delta_vis_0 = baseline_vis_mean - baseline_blind_mean``

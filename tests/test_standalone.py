@@ -1,4 +1,4 @@
-"""Offline CPU tests for the standalone Language-Native release."""
+"""Offline CPU tests for the standalone Language-Native package."""
 
 import json
 import math
@@ -11,8 +11,8 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-RELEASE = Path(__file__).absolute().parents[1]
-if not (RELEASE / "src/language_native").is_dir():
+ROOT = Path(__file__).absolute().parents[1]
+if not (ROOT / "src/language_native").is_dir():
     pytest.skip("Run this suite from the exported tree.", allow_module_level=True)
 
 from language_native import OrthogonalFrame
@@ -174,8 +174,8 @@ def run_cli(tmp_path, name, *args):
     )
     result = subprocess.run(
         [
-            sys.executable, "-I", "-B", "-c", code, str(RELEASE / "src"),
-            str(RELEASE / "scripts" / name), *map(str, args),
+            sys.executable, "-I", "-B", "-c", code, str(ROOT / "src"),
+            str(ROOT / "scripts" / name), *map(str, args),
         ],
         cwd=tmp_path, env={**os.environ, "HF_HUB_OFFLINE": "1"},
         capture_output=True, text=True, timeout=60, check=False,

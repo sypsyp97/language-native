@@ -13,7 +13,7 @@ from language_native.core import compute_unit_weighted_objective
 
 ROOT = Path(__file__).resolve().parents[1]
 # Public exports and required command-line options.
-API = json.loads((ROOT / "tests/data/v3_api.json").read_text())
+API = json.loads((ROOT / "tests/data/public_api.json").read_text())
 
 
 def test_runtime_requirements():
@@ -31,14 +31,14 @@ def test_runtime_requirements():
 
 
 @pytest.mark.parametrize("module,names", API["exports"].items())
-def test_release_exports(module, names):
+def test_public_exports(module, names):
     public = importlib.import_module(module)
     assert set(names) == set(public.__all__)
     assert all(hasattr(public, name) for name in names)
 
 
 @pytest.mark.parametrize("script,flags", API["flags"].items())
-def test_release_options(script, flags, monkeypatch):
+def test_cli_options(script, flags, monkeypatch):
     class Parsed(Exception):
         pass
 
@@ -52,7 +52,7 @@ def test_release_options(script, flags, monkeypatch):
         main()
 
 
-def test_release_errors(capsys):
+def test_public_errors(capsys):
     judge = runpy.run_path(str(ROOT / "scripts/eval_blind_judge.py"))["main"]
     with pytest.raises(ValueError) as err:
         judge(["--out-dir", "."])
@@ -68,7 +68,9 @@ def test_release_errors(capsys):
     assert str(err.value) == "q_matrix must have shape (8, 8), got (4, 4)"
 
 
-def test_private_strings():
+def test_repository_text():
+    readme = (ROOT / "README.md").read_text()
+    assert not re.search(r"(?<!deepseek-)\bv(?:4\.[01]|3\.0)\b|arXiv:2612\.02712v4\b", readme, re.I)
     paths = [ROOT / "README.md", ROOT / "pyproject.toml"]
     for folder in ("src", "scripts", "examples", "tests"):
         paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts)

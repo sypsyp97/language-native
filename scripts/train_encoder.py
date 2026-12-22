@@ -67,14 +67,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--optimizer",
         choices=("adamw", "normuon"),
         default="adamw",
-        help="Optimizer for head updates: 'adamw' (default, matches v3/v4 regression fixtures) or "
+        help="Optimizer for head updates: 'adamw' (default) or "
         "'normuon' (NorMuon + 5-step Polar Express on shared_proj.weight and AdamW wd=0 on ortho_frame.A).",
     )
     p.add_argument(
         "--schedule",
         choices=("constant", "wsd"),
         default="constant",
-        help="Learning-rate schedule: 'constant' (default, matches v3/v4 regression fixtures) or "
+        help="Learning-rate schedule: 'constant' (default) or "
         "'wsd' (Warmup-Stable-Decay via wsd_lr_multiplier).",
     )
     p.add_argument("--delta", type=float, default=float(PUBLISHED_STEP_CONFIG["delta"]))

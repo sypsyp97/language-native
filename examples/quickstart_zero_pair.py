@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal offline CPU quickstart for Language-Native v4: orthogonal decomposition, 1:1:1 objective, and pure-text linear map."""
+"""Minimal offline CPU quickstart for Language-Native: orthogonal decomposition, 1:1:1 objective, and pure-text linear map."""
 
 from __future__ import annotations
 

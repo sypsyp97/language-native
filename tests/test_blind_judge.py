@@ -14,7 +14,7 @@ MODEL = "glm-5-3-flash-low"
 VERDICT = '{"items":[{"idx":0,"score":2,"refusal":false,"reason":"match"}]}'
 
 
-HTTP = json.loads((ROOT / "tests/data/v3.json").read_text())["http"]
+HTTP = json.loads((ROOT / "tests/data/cli_reference.json").read_text())["http"]
 RUBRIC, USER = [m["content"] for m in HTTP["messages"]]
 INSTRUCTION, PAYLOAD = USER.split("\n", 1)
 
